@@ -114,7 +114,7 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
 
 
 def preview(page: Path, x: float, y: float, zoom: float, mask_kind: str):
-    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input"}:
+    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input", "color_mask", "color_result", "ai_mask"}:
         raise ValueError("Unknown mask")
     images = []
     for name in ("original", "result", mask_kind):
@@ -127,6 +127,6 @@ def preview(page: Path, x: float, y: float, zoom: float, mask_kind: str):
             left = max(0, min(width - cw, round(x / 100 * width - cw / 2)))
             top = max(0, min(height - ch, round(y / 100 * height - ch / 2)))
             cropped = source.crop((left, top, left + cw, top + ch))
-            cropped.thumbnail((1600, 1600), Image.Resampling.NEAREST if name in {"mask", "changed", "score"} else Image.Resampling.LANCZOS)
+            cropped.thumbnail((1600, 1600), Image.Resampling.NEAREST if name in {"mask", "changed", "score", "color_mask", "ai_mask"} else Image.Resampling.LANCZOS)
             images.append(cropped.copy())
     return tuple(images)
