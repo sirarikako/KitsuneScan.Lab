@@ -61,7 +61,9 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
 def export_cached(page, root, threshold, mode):
     started = time.perf_counter()
     meta, score = cached_inputs(page)
-    with Image.open(page / "original.png") as source, Image.open(page / "ai_raw.png") as raw:
+    color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
+    base = "color_result.png" if color_enabled else "original.png"
+    with Image.open(page / base) as source, Image.open(page / "ai_raw.png") as raw:
         original = np.array(source.convert("RGB"))
         restored = np.array(raw.convert("RGB"))
     if original.shape != restored.shape or original.shape[:2] != score.shape or not np.isfinite(score).all():
