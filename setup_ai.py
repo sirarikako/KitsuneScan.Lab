@@ -12,6 +12,41 @@ import venv
 from lab.ai_config import ROOT, SOURCE, SOURCE_URL, REVISION, WEIGHT, WEIGHT_URL, MANIFEST, GPU_READY, GPU_VERSION, GPU_INDEX
 
 
+def clean_generated_bytecode(source: Path):
+    """Permit only disposable, untracked Python import caches from old runs."""
+    source = source.resolve()
+    raw = subprocess.check_output(
+        ["git", "-C", str(source), "status", "--porcelain=v1", "-z",
+         "--untracked-files=all", "--no-renames"]
+    )
+    entries = [entry for entry in raw.decode("utf-8", errors="surrogateescape").split("\0") if entry]
+    caches = []
+    unexpected = []
+    for entry in entries:
+        relative = Path(entry[3:])
+        path = source / relative
+        if (entry.startswith("?? ") and relative.parent.name == "__pycache__"
+                and relative.suffix == ".pyc" and not relative.is_absolute()
+                and path.resolve().is_relative_to(source)
+                and path.is_file() and not path.is_symlink()):
+            caches.append(path)
+        else:
+            unexpected.append(entry)
+    if unexpected:
+        raise RuntimeError("Upstream checkout has local modifications:\n" + "\n".join(unexpected))
+    for path in caches:
+        path.unlink(missing_ok=True)
+    if caches:
+        print(f"Removed {len(caches)} generated Python bytecode cache file(s).", flush=True)
+    # Recheck so genuine changes are never silently ignored.
+    remaining = subprocess.check_output(
+        ["git", "-C", str(source), "status", "--porcelain=v1", "--untracked-files=all"],
+        text=True, encoding="utf-8", errors="replace"
+    ).strip()
+    if remaining:
+        raise RuntimeError("Upstream checkout has local modifications:\n" + remaining)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--gpu", action="store_true")
@@ -37,9 +72,9 @@ def main():
         subprocess.run(["git", "clone", SOURCE_URL, str(SOURCE)], check=True)
     if subprocess.check_output(["git", "-C", str(SOURCE), "remote", "get-url", "origin"], text=True).strip() != SOURCE_URL:
         raise RuntimeError("Unexpected upstream remote")
+    clean_generated_bytecode(SOURCE)
     subprocess.run(["git", "-C", str(SOURCE), "checkout", "--detach", REVISION], check=True)
-    if subprocess.check_output(["git", "-C", str(SOURCE), "status", "--porcelain"], text=True).strip():
-        raise RuntimeError("Upstream checkout has local modifications")
+    clean_generated_bytecode(SOURCE)
     if not WEIGHT.exists():
         partial = WEIGHT.with_suffix(".download")
         try:
@@ -57,7 +92,7 @@ def main():
         if previous["weight_sha256"] != digest:
             raise RuntimeError("Weight changed since installation; review before proceeding")
     MANIFEST.write_text(json.dumps({"revision": REVISION, "weight_url": WEIGHT_URL, "weight_sha256": digest}, indent=2), encoding="utf-8")
-    command = [str(python), str(ROOT / "ai_worker.py"), "--smoke"]
+    command = [str(python), "-B", str(ROOT / "ai_worker.py"), "--smoke"]
     if args.gpu:
         command += ["--device", "gpu", "--tile", "512"]
     subprocess.run(command, check=True)
