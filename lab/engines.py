@@ -82,8 +82,12 @@ class ColorEngine:
                     scale = min(1.0, 512 / max(height, width))
                     small = cv2.resize(chroma.astype(np.float32), (max(1, round(width * scale)),
                                        max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
-                    # Median background estimate in signed chroma, not grayscale.
-                    background = cv2.medianBlur(small, 5)
+                    # Estimate the positive color excess of the paper. A 5px
+                    # median absorbs a 3px stroke into the background. Use a
+                    # wider window on the <=512px working image; uint8 allows
+                    # OpenCV median kernels larger than five.
+                    positive = np.rint(np.clip(small, 0, 255)).astype(np.uint8)
+                    background = cv2.medianBlur(positive, 11).astype(np.float32)
                     background = cv2.resize(background, (width, height), interpolation=cv2.INTER_LINEAR)
                     local |= (chroma >= max(2, delta // 2)) & (chroma - background >= delta)
             if self.method == "rgb":
