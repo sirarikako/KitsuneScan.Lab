@@ -67,6 +67,12 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             page.mkdir()
             for name, array in (("original", image), ("result", result.image), ("mask", result.mask), ("changed", changed)):
                 Image.fromarray(array).save(page / f"{name}.png")
+            for name, array in (result.diagnostics or {}).items():
+                if name == "score":
+                    np.save(page / "score.npy", array, allow_pickle=False)
+                    Image.fromarray(np.rint(np.clip(array, 0, 1) * 255).astype(np.uint8)).save(page / "score.png")
+                else:
+                    Image.fromarray(array).save(page / f"{name}.png")
             if image.shape != source_image.shape:
                 Image.fromarray(source_image).save(page / "source_original.png")
             with path.open("rb") as source:
@@ -106,16 +112,19 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
 
 
 def preview(page: Path, x: float, y: float, zoom: float, mask_kind: str):
-    if mask_kind not in {"mask", "changed"}:
+    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input"}:
         raise ValueError("Unknown mask")
     images = []
     for name in ("original", "result", mask_kind):
+        if not (page / f"{name}.png").exists() and name == mask_kind:
+            images.append(None)
+            continue
         with Image.open(page / f"{name}.png") as source:
             width, height = source.size
             cw, ch = max(1, round(width / zoom)), max(1, round(height / zoom))
             left = max(0, min(width - cw, round(x / 100 * width - cw / 2)))
             top = max(0, min(height - ch, round(y / 100 * height - ch / 2)))
             cropped = source.crop((left, top, left + cw, top + ch))
-            cropped.thumbnail((1600, 1600), Image.Resampling.LANCZOS if name != mask_kind else Image.Resampling.NEAREST)
+            cropped.thumbnail((1600, 1600), Image.Resampling.NEAREST if name in {"mask", "changed", "score"} else Image.Resampling.LANCZOS)
             images.append(cropped.copy())
     return tuple(images)
