@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 import numpy as np
 from PIL import Image
 
+from lab.recompose import apply_policy
 from lab.ai_config import SOURCE, WEIGHT, MANIFEST, REVISION, STR_WEIGHT, STR_MANIFEST, TILE_SIZES, tile_halo
 
 
@@ -135,18 +136,6 @@ def load_predictor(device="cpu", threads=1, horizontal_flip=False, model_name="s
         return np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8), score
     return predict, {"device": paddle.get_device(), "paddle_version": paddle.__version__,
                      "cpu_threads_requested": threads if device == "cpu" else None}
-
-
-def apply_policy(image, restored, score, threshold, mode):
-    mask = score >= threshold
-    if mode == "masked":
-        result = image.copy()
-        result[mask] = restored[mask]
-    elif mode == "full":
-        result = restored
-    else:
-        raise ValueError("Unknown output mode")
-    return result, mask.astype(np.uint8) * 255
 
 
 def main():
