@@ -115,7 +115,7 @@ class StraidrEngine:
             model_input = normalize_illumination(image) if self.illumination else None
             Image.fromarray(image).save(source)
             check_cancel(cancel)
-            command = [str(python), "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
+            command = [str(python), "-B", "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
                        "--output", str(output), "--mask", str(mask), "--threshold", str(self.threshold),
                        "--mode", self.mode, "--tile", str(self.tile), "--device", self.device,
                        "--threads", str(self.threads), "--metrics", str(metrics),
