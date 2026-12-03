@@ -10,6 +10,7 @@ class ErasureResult:
     image: np.ndarray
     mask: np.ndarray
     performance: dict | None = None
+    diagnostics: dict | None = None
 
 
 class Engine(Protocol):
@@ -70,6 +71,7 @@ def run_pipeline(image: np.ndarray, engines: list[Engine], progress=None, cancel
     current = image.copy()
     combined = np.zeros(image.shape[:2], dtype=np.uint8)
     performance = None
+    diagnostics = None
     for engine in engines:
         if hasattr(engine, "run_with_progress") and (progress is not None or cancel is not None):
             result = engine.run_with_progress(current, progress, cancel=cancel)
@@ -81,7 +83,8 @@ def run_pipeline(image: np.ndarray, engines: list[Engine], progress=None, cancel
         combined = np.maximum(combined, (result.mask != 0).astype(np.uint8) * 255)
         current = result.image
         performance = result.performance
-    return ErasureResult(current, combined, performance)
+        diagnostics = result.diagnostics
+    return ErasureResult(current, combined, performance, diagnostics)
 
 
 def difference_mask(before: np.ndarray, after: np.ndarray) -> np.ndarray:
