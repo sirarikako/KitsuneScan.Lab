@@ -51,7 +51,7 @@ def run_batch(paths: list[Path], engine: Engine, root: Path) -> tuple[Path, list
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
             info = {
                 "page": page.name, "source_name": path.name, "source_sha256": digest,
-                "engine": engine.name, "parameters": engine.metadata() if hasattr(engine, "metadata") else asdict(engine),
+                "engine": engine.name, "parameters": json.loads(json.dumps(engine.metadata() if hasattr(engine, "metadata") else asdict(engine), allow_nan=False)),
                 "width": image.shape[1], "height": image.shape[0],
                 "seconds": round(elapsed, 6), "mask_pixels": int(np.count_nonzero(result.mask)),
                 "changed_pixels": int(np.count_nonzero(changed)), "opencv": cv2.__version__,
