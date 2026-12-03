@@ -12,6 +12,7 @@ from contextlib import contextmanager
 
 import psutil
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -45,6 +46,22 @@ def cpu_thread_count(requested):
     return requested or min(8, psutil.cpu_count(logical=False) or os.cpu_count() or 1)
 
 
+def normalize_illumination(image):
+    """Estimate slowly varying paper illumination; keep color and geometry."""
+    h, w = image.shape[:2]
+    scale = min(1.0, 384 / max(h, w))
+    small = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
+                       interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    kernel_size = max(3, (min(gray.shape) // 12) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+    background = cv2.GaussianBlur(background, (0, 0), max(1, kernel_size / 3))
+    background = cv2.resize(background, (w, h), interpolation=cv2.INTER_LINEAR)
+    gain = np.minimum(2.5, 245.0 / np.maximum(background.astype(np.float32), 32))
+    return np.rint(np.clip(image.astype(np.float32) * gain[..., None], 0, 255)).astype(np.uint8)
+
+
 @dataclass(frozen=True)
 class StraidrEngine:
     threshold: float = 0.5
@@ -53,12 +70,16 @@ class StraidrEngine:
     name: str = "straidr"
     device: str = "cpu"
     threads: int = 0
+    preset: str = "fast"
+    illumination: bool = False
 
     def __post_init__(self):
         if not 0 <= self.threshold <= 1 or self.mode not in ("masked", "full") or self.tile not in (256, 512):
             raise ValueError("Invalid AI options")
         if self.device not in ("auto", "cpu", "gpu") or not 0 <= self.threads <= 256:
             raise ValueError("Invalid device or threads")
+        if self.preset not in ("fast", "upstream"):
+            raise ValueError("Invalid inference preset")
         if self.device == "auto":
             object.__setattr__(self, "device", "gpu" if gpu_validated() else "cpu")
         object.__setattr__(self, "threads", cpu_thread_count(self.threads))
@@ -74,7 +95,9 @@ class StraidrEngine:
     def metadata(self):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         return {"engine": self.name, "threshold": self.threshold, "mode": self.mode,
-                "tile": self.tile, "halo": 64, "revision": REVISION,
+                "tile": self.tile, "halo": 106 if self.preset == "upstream" and self.tile == 512 else 64,
+                "preset": self.preset, "illumination": self.illumination,
+                "mask_semantics": "handwriting_mean_direct_v2", "revision": REVISION,
                 "weight_sha256": manifest["weight_sha256"], "device": self.device, "cpu_threads_requested": self.threads if self.device == "cpu" else None}
 
     def run(self, image):
@@ -87,12 +110,20 @@ class StraidrEngine:
         with tempfile.TemporaryDirectory(prefix="kitsunescan-ai-") as temp:
             source, output, mask = (Path(temp) / name for name in ("input.png", "output.png", "mask.png"))
             metrics = Path(temp) / "performance.json"
+            raw = Path(temp) / "ai_raw.png"
+            score_path = Path(temp) / "score.npy"
+            model_input = normalize_illumination(image) if self.illumination else None
             Image.fromarray(image).save(source)
             check_cancel(cancel)
             command = [str(python), "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
                        "--output", str(output), "--mask", str(mask), "--threshold", str(self.threshold),
                        "--mode", self.mode, "--tile", str(self.tile), "--device", self.device,
-                       "--threads", str(self.threads), "--metrics", str(metrics)]
+                       "--threads", str(self.threads), "--metrics", str(metrics),
+                       "--raw-output", str(raw), "--score-output", str(score_path), "--preset", self.preset]
+            if model_input is not None:
+                model_path = Path(temp) / "model_input.png"
+                Image.fromarray(model_input).save(model_path)
+                command += ["--model-input", str(model_path)]
             env = os.environ.copy()
             if self.device == "cpu":
                 for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "FLAGS_paddle_num_threads"):
@@ -100,8 +131,13 @@ class StraidrEngine:
             run_worker(command, progress, cancel=cancel, env=env)
             check_cancel(cancel)
             performance = json.loads(metrics.read_text(encoding="utf-8"))
+            with Image.open(raw) as raw_image:
+                diagnostics = {"ai_raw": np.array(raw_image.convert("RGB")),
+                               "score": np.load(score_path, allow_pickle=False)}
+            if model_input is not None:
+                diagnostics["model_input"] = model_input
             with Image.open(output) as out, Image.open(mask) as m:
-                return ErasureResult(np.array(out.convert("RGB")), np.array(m.convert("L")), performance)
+                return ErasureResult(np.array(out.convert("RGB")), np.array(m.convert("L")), performance, diagnostics)
 
 
 def run_worker(command, progress=None, timeout=1800, cancel=None, env=None):
