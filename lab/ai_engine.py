@@ -8,12 +8,20 @@ import queue
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
+
+import psutil
 
 import numpy as np
 from PIL import Image
 
 from .ai_config import ROOT, SOURCE, WEIGHT, MANIFEST, REVISION
 from .engines import ErasureResult, validate_image
+from .lifecycle import kill_worker_tree
+
+_worker_lock = threading.Lock()
+_active_workers = {}
+_stopping = False
 
 
 @dataclass(frozen=True)
@@ -62,9 +70,7 @@ def run_worker(command, progress=None, timeout=1800):
     tail = deque(maxlen=40)
     prefix = "KITSUNESCAN_PROGRESS "
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors="replace",
-                          bufsize=1) as process:
+    with managed_worker(command) as process:
         def read_lines():
             try:
                 for line in process.stdout:
@@ -97,7 +103,58 @@ def run_worker(command, progress=None, timeout=1800):
             if process.wait(timeout=remaining):
                 raise RuntimeError("AI inference failed: " + "".join(tail)[-3000:])
         finally:
+            try:
+                stop_worker(process)
+            finally:
+                reader.join(timeout=2)
+
+
+
+def stop_worker(process):
+    # Popen owns the process handle; psutil additionally covers venv children.
+    with _worker_lock:
+        identity = _active_workers.get(process)
+        if process.poll() is None:
+            kill_worker_tree(identity)
             if process.poll() is None:
-                process.kill()
-                process.wait()
-            reader.join(timeout=2)
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+    process.wait(timeout=5)
+
+
+@contextmanager
+def managed_worker(command):
+    with _worker_lock:
+        if _stopping:
+            raise RuntimeError("Application is shutting down")
+        process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors="replace",
+                                   bufsize=1)
+        try:
+            identity = psutil.Process(process.pid)
+        except psutil.NoSuchProcess:
+            identity = None
+        _active_workers[process] = identity
+    try:
+        yield process
+    finally:
+        try:
+            stop_worker(process)
+        finally:
+            with _worker_lock:
+                _active_workers.pop(process, None)
+            process.stdout.close()
+
+
+def stop_active_workers():
+    global _stopping
+    with _worker_lock:
+        _stopping = True
+        active = list(_active_workers)
+    for process in active:
+        try:
+            stop_worker(process)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"Could not stop AI worker {process.pid}: {exc}", flush=True)
