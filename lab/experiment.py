@@ -13,6 +13,7 @@ from PIL import Image, ImageOps, __version__ as pillow_version
 from .engines import Engine, difference_mask, run_pipeline
 from dataclasses import asdict
 from .cancellation import ProcessingCancelled, check_cancel
+from .preprocess import resize_for_processing
 
 MAX_PIXELS = 40_000_000
 MAX_FILES = 20
@@ -51,10 +52,7 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             source_image = load_image(path)
             image = source_image
             original_height, original_width = image.shape[:2]
-            if max_edge and max(original_height, original_width) > max_edge:
-                scaled = Image.fromarray(image)
-                scaled.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                image = np.array(scaled)
+            image = resize_for_processing(image, max_edge)
             check_cancel(cancel)
             started = time.perf_counter()
             notify("processing")
