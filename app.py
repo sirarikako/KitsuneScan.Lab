@@ -5,6 +5,7 @@ os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
 import gradio as gr
 
 from lab.engines import ColorEngine
+from lab.ai_engine import StraidrEngine
 from lab.experiment import preview, run_batch
 
 ROOT = Path(__file__).resolve().parent / "results"
@@ -16,13 +17,17 @@ def show_page(state, selected, x, y, zoom, kind):
     return preview(Path(state["folder"]) / selected, x, y, zoom, kind)
 
 
-def process(files, colors, strength, dilation, x, y, zoom, kind):
+def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, x, y, zoom, kind):
     if not files:
         raise gr.Error("请选择图片")
-    if not colors:
-        raise gr.Error("请至少选择一种颜色")
     try:
-        engine = ColorEngine(tuple(colors), int(strength), int(dilation))
+        if engine_name == "straidr":
+            engine = StraidrEngine(float(threshold), mode, int(tile))
+            engine.python()
+        else:
+            if not colors:
+                raise ValueError("请至少选择一种颜色")
+            engine = ColorEngine(tuple(colors), int(strength), int(dilation))
         folder, rows, archive = run_batch([Path(f) for f in files], engine, ROOT)
     except Exception as exc:
         raise gr.Error(str(exc)) from exc
@@ -35,9 +40,14 @@ def process(files, colors, strength, dilation, x, y, zoom, kind):
 
 def build_app():
     with gr.Blocks(analytics_enabled=False, title="KitsuneScan Lab") as demo:
-        gr.Markdown("# KitsuneScan Lab\n本地彩笔擦除验证 · 请注意同色印刷内容可能被误删。")
+        gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
         files = gr.File(label="选择图片（最多 20 张）", file_count="multiple", file_types=["image"], type="filepath")
+        engine_name = gr.Radio([("AI 黑笔 / 通用手写（STRAIDR）", "straidr"), ("OpenCV 红蓝笔", "opencv")], value="straidr", label="处理引擎")
+        with gr.Row():
+            threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 擦除概率阈值")
+            mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="masked", label="AI 输出模式")
+            tile = gr.Radio([("512 像素", 512), ("256 像素（低内存）", 256)], value=512, label="AI 分块")
         with gr.Row():
             colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=["red", "blue"], label="擦除颜色")
             strength = gr.Slider(0, 100, value=50, step=1, label="识别强度")
@@ -55,7 +65,7 @@ def build_app():
             mask = gr.Image(label="Mask", interactive=False, format="png")
         archive = gr.File(label="下载完整分辨率结果 ZIP", interactive=False)
         table = gr.Dataframe(headers=["页", "文件名", "状态", "耗时(s)", "识别像素", "修改像素", "错误"], interactive=False)
-        execute.click(process, [files, colors, strength, dilation, x, y, zoom, kind], [state, page, archive, table, original, result, mask], concurrency_limit=1)
+        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, x, y, zoom, kind], [state, page, archive, table, original, result, mask], concurrency_limit=1)
         for control in (page, x, y, zoom, kind):
             control.change(show_page, [state, page, x, y, zoom, kind], [original, result, mask], queue=False)
     return demo

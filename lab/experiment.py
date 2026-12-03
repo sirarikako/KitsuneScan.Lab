@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps, __version__ as pillow_version
 
-from .engines import ColorEngine, difference_mask, run_pipeline
+from .engines import Engine, difference_mask, run_pipeline
+from dataclasses import asdict
 
 MAX_PIXELS = 40_000_000
 MAX_FILES = 20
@@ -28,7 +29,7 @@ def load_image(path: Path) -> np.ndarray:
         return np.array(Image.alpha_composite(white, rgba).convert("RGB"))
 
 
-def run_batch(paths: list[Path], engine: ColorEngine, root: Path) -> tuple[Path, list[dict], Path]:
+def run_batch(paths: list[Path], engine: Engine, root: Path) -> tuple[Path, list[dict], Path]:
     if not 1 <= len(paths) <= MAX_FILES:
         raise ValueError("Choose 1–20 images")
     root.mkdir(parents=True, exist_ok=True)
@@ -50,8 +51,8 @@ def run_batch(paths: list[Path], engine: ColorEngine, root: Path) -> tuple[Path,
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
             info = {
                 "page": page.name, "source_name": path.name, "source_sha256": digest,
-                "engine": engine.name, "colors": list(engine.colors), "strength": engine.strength,
-                "dilation": engine.dilation, "width": image.shape[1], "height": image.shape[0],
+                "engine": engine.name, "parameters": engine.metadata() if hasattr(engine, "metadata") else asdict(engine),
+                "width": image.shape[1], "height": image.shape[0],
                 "seconds": round(elapsed, 6), "mask_pixels": int(np.count_nonzero(result.mask)),
                 "changed_pixels": int(np.count_nonzero(changed)), "opencv": cv2.__version__,
                 "numpy": np.__version__, "pillow": pillow_version, "status": "ok",
