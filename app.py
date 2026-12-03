@@ -62,6 +62,8 @@ def progress_reporter(progress):
                 fraction = 0.99
             elif stage == "complete":
                 fraction = 1.0
+            elif stage == "cancelled":
+                fraction = min(0.99, (page - 1) / pages)
         progress(fraction, desc=f"{label} · 已耗时 {elapsed // 60:02d}:{elapsed % 60:02d}")
 
     return report
@@ -134,7 +136,7 @@ def build_app():
             y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
             kind = gr.Radio([("识别 Mask", "mask"), ("实际修改 Mask", "changed")], value="mask", label="Mask 类型")
         with gr.Row():
-            original = gr.Image(label="原始图片", interactive=False, format="png")
+            original = gr.Image(label="处理前图片", interactive=False, format="png")
             result = gr.Image(label="处理结果", interactive=False, format="png")
             mask = gr.Image(label="Mask", interactive=False, format="png")
         archive = gr.File(label="下载处理结果 ZIP", interactive=False)
