@@ -12,6 +12,7 @@ from PIL import Image, ImageOps, __version__ as pillow_version
 
 from .engines import Engine, difference_mask, run_pipeline
 from dataclasses import asdict
+from .cancellation import ProcessingCancelled, check_cancel
 
 MAX_PIXELS = 40_000_000
 MAX_FILES = 20
@@ -29,9 +30,11 @@ def load_image(path: Path) -> np.ndarray:
         return np.array(Image.alpha_composite(white, rgba).convert("RGB"))
 
 
-def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None) -> tuple[Path, list[dict], Path]:
+def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_edge=0, cancel=None) -> tuple[Path, list[dict], Path]:
     if not 1 <= len(paths) <= MAX_FILES:
         raise ValueError("Choose 1–20 images")
+    if max_edge not in (0, 1200, 1600, 2400):
+        raise ValueError("Invalid processing resolution")
     root.mkdir(parents=True, exist_ok=True)
     folder = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8])
     folder.mkdir()
@@ -43,28 +46,56 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None) -> t
                 progress(i, len(paths), stage, done, total)
 
         try:
+            check_cancel(cancel)
             notify("reading")
-            image = load_image(path)
+            source_image = load_image(path)
+            image = source_image
+            original_height, original_width = image.shape[:2]
+            if max_edge and max(original_height, original_width) > max_edge:
+                scaled = Image.fromarray(image)
+                scaled.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                image = np.array(scaled)
+            check_cancel(cancel)
             started = time.perf_counter()
             notify("processing")
-            result = run_pipeline(image, [engine], notify if progress else None)
+            check_cancel(cancel)
+            result = run_pipeline(image, [engine], notify if progress else None, cancel=cancel)
+            check_cancel(cancel)
             elapsed = time.perf_counter() - started
             notify("exporting")
             changed = difference_mask(image, result.image)
             page.mkdir()
             for name, array in (("original", image), ("result", result.image), ("mask", result.mask), ("changed", changed)):
                 Image.fromarray(array).save(page / f"{name}.png")
+            for name, array in (result.diagnostics or {}).items():
+                if name == "score":
+                    np.save(page / "score.npy", array, allow_pickle=False)
+                    Image.fromarray(np.rint(np.clip(array, 0, 1) * 255).astype(np.uint8)).save(page / "score.png")
+                else:
+                    Image.fromarray(array).save(page / f"{name}.png")
+            if image.shape != source_image.shape:
+                Image.fromarray(source_image).save(page / "source_original.png")
             with path.open("rb") as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
             info = {
                 "page": page.name, "source_name": path.name, "source_sha256": digest,
                 "engine": engine.name, "parameters": json.loads(json.dumps(engine.metadata() if hasattr(engine, "metadata") else asdict(engine), allow_nan=False)),
                 "width": image.shape[1], "height": image.shape[0],
+                "source_width": original_width, "source_height": original_height, "max_edge": max_edge,
+                "performance": result.performance,
                 "seconds": round(elapsed, 6), "mask_pixels": int(np.count_nonzero(result.mask)),
                 "changed_pixels": int(np.count_nonzero(changed)), "opencv": cv2.__version__,
                 "numpy": np.__version__, "pillow": pillow_version, "status": "ok",
             }
             (page / "metadata.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        except ProcessingCancelled as exc:
+            if page.exists():
+                shutil.rmtree(page)
+            rows.append({"page": page.name, "source_name": path.name, "status": "cancelled", "error": str(exc)})
+            for j, pending in enumerate(paths[i:], i + 1):
+                rows.append({"page": f"page-{j:03d}", "source_name": pending.name, "status": "skipped", "error": "用户取消处理"})
+            notify("cancelled")
+            break
         except Exception as exc:
             if page.exists():
                 shutil.rmtree(page)
@@ -76,21 +107,24 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None) -> t
     (folder / "summary.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     archive = Path(shutil.make_archive(str(folder), "zip", root_dir=folder))
     if progress:
-        progress(len(paths), len(paths), "complete", 0, 0)
+        progress(len(paths), len(paths), "cancelled" if any(r["status"] in ("cancelled", "skipped") for r in rows) else "complete", 0, 0)
     return folder, rows, archive
 
 
 def preview(page: Path, x: float, y: float, zoom: float, mask_kind: str):
-    if mask_kind not in {"mask", "changed"}:
+    if mask_kind not in {"mask", "changed", "score", "ai_raw", "model_input"}:
         raise ValueError("Unknown mask")
     images = []
     for name in ("original", "result", mask_kind):
+        if not (page / f"{name}.png").exists() and name == mask_kind:
+            images.append(None)
+            continue
         with Image.open(page / f"{name}.png") as source:
             width, height = source.size
             cw, ch = max(1, round(width / zoom)), max(1, round(height / zoom))
             left = max(0, min(width - cw, round(x / 100 * width - cw / 2)))
             top = max(0, min(height - ch, round(y / 100 * height - ch / 2)))
             cropped = source.crop((left, top, left + cw, top + ch))
-            cropped.thumbnail((1600, 1600), Image.Resampling.LANCZOS if name != mask_kind else Image.Resampling.NEAREST)
+            cropped.thumbnail((1600, 1600), Image.Resampling.NEAREST if name in {"mask", "changed", "score"} else Image.Resampling.LANCZOS)
             images.append(cropped.copy())
     return tuple(images)

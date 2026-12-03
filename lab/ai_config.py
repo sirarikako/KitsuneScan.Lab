@@ -7,3 +7,7 @@ WEIGHT_URL = "https://github.com/zdyshine/Baidu-netdisk-AI-Image-processing-Chal
 SOURCE = ROOT / "models" / "straidr-source"
 WEIGHT = ROOT / "models" / "STE_idr_best.pdparams"
 MANIFEST = ROOT / "models" / "straidr.json"
+
+GPU_READY = ROOT / ".venv-ai-gpu" / "validated.json"
+GPU_VERSION = "3.3.0"
+GPU_INDEX = "https://www.paddlepaddle.org.cn/packages/stable/cu129/"

@@ -16,11 +16,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("tile,mode,size", [
-    (512, "masked", (389, 137)),
-    (256, "full", (137, 97)),
+@pytest.mark.parametrize("tile,mode,size,preset,illumination", [
+    (512, "masked", (389, 137), "fast", False),
+    (256, "full", (137, 97), "upstream", True),
 ])
-def test_real_ai_batch(tmp_path, tile, mode, size):
+def test_real_ai_batch(tmp_path, tile, mode, size, preset, illumination):
     # Width crosses a tile stride, so the real model must process multiple tiles.
     image = Image.new("RGB", size, "white")
     draw = ImageDraw.Draw(image)
@@ -29,7 +29,9 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
     source = tmp_path / "中文_日本語.png"
     image.save(source)
     original_bytes = source.read_bytes()
-    engine = StraidrEngine(threshold=0.5, mode=mode, tile=tile)
+    device = os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu")
+    threads = 1 if tile == 512 else 2
+    engine = StraidrEngine(threshold=0.5, mode=mode, tile=tile, device=device, threads=threads, preset=preset, illumination=illumination)
     events = []
     folder, rows, archive = run_batch([source], engine, tmp_path / "results",
                                      progress=lambda *event: events.append(event))
@@ -43,12 +45,31 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
     assert json.loads((folder / "summary.json").read_text(encoding="utf-8")) == rows
     assert rows[0]["parameters"]["tile"] == tile
     assert rows[0]["parameters"]["mode"] == mode
+    assert rows[0]["parameters"]["mask_semantics"] == "handwriting_mean_direct_v2"
+    assert rows[0]["parameters"]["preset"] == preset
+    performance = rows[0]["performance"]
+    assert performance["device"].startswith(device)
+    assert performance["cpu_threads_requested"] == (threads if device == "cpu" else None)
+    assert performance["tiles"] == total
+    assert performance["model_forwards"] == total * (2 if preset == "upstream" else 1)
+    assert 0 <= performance["score_min"] <= performance["score_max"] <= 1
+    assert performance["model_load_seconds"] > 0
+    assert performance["inference_seconds"] > 0
     page = folder / "page-001"
     arrays = {}
-    for name in ("original", "result", "mask", "changed"):
+    for name in ("original", "result", "mask", "changed", "ai_raw", "score"):
         with Image.open(page / f"{name}.png") as output:
             assert output.size == size
             arrays[name] = np.array(output)
+    score = np.load(page / "score.npy", allow_pickle=False)
+    assert score.shape == arrays["mask"].shape and score.dtype == np.float32
+    assert np.array_equal(arrays["mask"] > 0, score >= 0.5)
+    assert np.array_equal(arrays["score"], np.rint(score * 255).astype(np.uint8))
+    if mode == "full":
+        assert np.array_equal(arrays["result"], arrays["ai_raw"])
+    else:
+        assert np.array_equal(arrays["result"][arrays["mask"] > 0], arrays["ai_raw"][arrays["mask"] > 0])
+    assert (page / "model_input.png").exists() == illumination
     assert arrays["original"].shape == arrays["result"].shape
     assert set(np.unique(arrays["mask"])) <= {0, 255}
     assert np.array_equal(arrays["changed"] > 0, np.any(arrays["original"] != arrays["result"], axis=2))
@@ -56,5 +77,38 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
         assert np.array_equal(arrays["original"][arrays["mask"] == 0], arrays["result"][arrays["mask"] == 0])
     with zipfile.ZipFile(archive) as z:
         assert z.testzip() is None
-        assert {"summary.json", "page-001/result.png", "page-001/mask.png", "page-001/metadata.json"} <= set(z.namelist())
-    print(f"Real model tile={tile}, mode={mode}, seconds={rows[0]['seconds']}")
+        assert {"summary.json", "page-001/result.png", "page-001/mask.png", "page-001/metadata.json", "page-001/ai_raw.png", "page-001/score.png", "page-001/score.npy"} <= set(z.namelist())
+    print(f"Real model tile={tile}, mode={mode}, seconds={rows[0]['seconds']}, performance={performance}")
+
+
+def test_real_cpu_thread_comparison(tmp_path):
+    if os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu") != "cpu":
+        pytest.skip("CPU thread comparison only")
+    source = tmp_path / "same.png"
+    image = Image.new("RGB", (100, 100), "white")
+    draw = ImageDraw.Draw(image)
+    draw.line((15, 20, 80, 60), fill="black", width=3)
+    image.save(source)
+    results = []
+    for threads in (1, 2):
+        engine = StraidrEngine(tile=256, device="cpu", threads=threads)
+        folder, rows, _ = run_batch([source], engine, tmp_path / "compare")
+        assert rows[0]["status"] == "ok", rows
+        assert rows[0]["performance"]["cpu_threads_requested"] == threads
+        with Image.open(folder / "page-001/result.png") as output:
+            results.append(np.array(output))
+        print(f"Same input threads={threads}: {rows[0]['performance']}")
+    diff = np.abs(results[0].astype(np.int16) - results[1].astype(np.int16))
+    print(f"Thread output comparison: max_abs={diff.max()}, changed_pixels={np.count_nonzero(np.any(diff != 0, axis=2))}")
+    # Threading may cause small numeric differences; do not assert bitwise equivalence.
+
+
+def test_upstream_stays_clean_after_real_inference():
+    import subprocess
+    from lab.ai_config import SOURCE
+
+    status = subprocess.check_output(
+        ["git", "-C", str(SOURCE), "status", "--porcelain", "--untracked-files=all"],
+        text=True,
+    )
+    assert not status.strip(), status
