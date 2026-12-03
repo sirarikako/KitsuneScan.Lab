@@ -16,10 +16,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .ai_config import ROOT, SOURCE, WEIGHT, MANIFEST, REVISION, GPU_READY, GPU_VERSION
+from .ai_config import ROOT, SOURCE, WEIGHT, MANIFEST, REVISION, GPU_READY, GPU_VERSION, STR_WEIGHT, STR_MANIFEST, STR_GPU_READY, TILE_SIZES, tile_halo
 from .engines import ErasureResult, validate_image
 from .lifecycle import kill_worker_tree
 from .cancellation import check_cancel
+from .preprocess import normalize_illumination, preprocess, METHODS
 
 _worker_lock = threading.Lock()
 _active_workers = {}
@@ -31,10 +32,11 @@ def environment_python(device):
     return ROOT / folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def gpu_validated():
+def gpu_validated(model="straidr"):
     try:
-        ready = json.loads(GPU_READY.read_text(encoding="utf-8"))
-        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        marker, manifest_path = (STR_GPU_READY, STR_MANIFEST) if model == "strnet2" else (GPU_READY, MANIFEST)
+        ready = json.loads(marker.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         return (environment_python("gpu").exists() and ready["revision"] == REVISION
                 and ready["paddle"] == GPU_VERSION and ready["smoke_tile"] == 512
                 and ready["weight_sha256"] == manifest["weight_sha256"])
@@ -44,22 +46,6 @@ def gpu_validated():
 
 def cpu_thread_count(requested):
     return requested or min(8, psutil.cpu_count(logical=False) or os.cpu_count() or 1)
-
-
-def normalize_illumination(image):
-    """Estimate slowly varying paper illumination; keep color and geometry."""
-    h, w = image.shape[:2]
-    scale = min(1.0, 384 / max(h, w))
-    small = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
-                       interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
-    kernel_size = max(3, (min(gray.shape) // 12) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
-    background = cv2.GaussianBlur(background, (0, 0), max(1, kernel_size / 3))
-    background = cv2.resize(background, (w, h), interpolation=cv2.INTER_LINEAR)
-    gain = np.minimum(2.5, 245.0 / np.maximum(background.astype(np.float32), 32))
-    return np.rint(np.clip(image.astype(np.float32) * gain[..., None], 0, 255)).astype(np.uint8)
 
 
 @dataclass(frozen=True)
@@ -72,31 +58,46 @@ class StraidrEngine:
     threads: int = 0
     preset: str = "fast"
     illumination: bool = False
+    preprocessing: str = "none"
+    window: int = 51
+    offset: int = 10
+    sauvola_k: float = 0.2
+    stitch: str = "blend"
 
     def __post_init__(self):
-        if not 0 <= self.threshold <= 1 or self.mode not in ("masked", "full") or self.tile not in (256, 512):
+        if not 0 <= self.threshold <= 1 or self.mode not in ("masked", "full") or self.tile not in TILE_SIZES:
             raise ValueError("Invalid AI options")
         if self.device not in ("auto", "cpu", "gpu") or not 0 <= self.threads <= 256:
             raise ValueError("Invalid device or threads")
         if self.preset not in ("fast", "upstream"):
             raise ValueError("Invalid inference preset")
+        if self.name not in ("straidr", "strnet2") or self.preprocessing not in METHODS or self.stitch not in ("crop", "blend"):
+            raise ValueError("Invalid model or quality options")
+        if self.illumination and self.preprocessing == "none":
+            object.__setattr__(self, "preprocessing", "normalize")
         if self.device == "auto":
-            object.__setattr__(self, "device", "gpu" if gpu_validated() else "cpu")
+            ready = gpu_validated() if self.name == "straidr" else gpu_validated(self.name)
+            object.__setattr__(self, "device", "gpu" if ready else "cpu")
         object.__setattr__(self, "threads", cpu_thread_count(self.threads))
 
     def python(self):
-        if self.device == "gpu" and not gpu_validated():
-            raise RuntimeError("GPU 环境未通过真实推理验证，请先运行 setup_ai_gpu.bat")
+        if self.device == "gpu" and not (gpu_validated() if self.name == "straidr" else gpu_validated(self.name)):
+            raise RuntimeError("GPU 环境未通过真实推理验证，请先验证对应模型 GPU 环境")
         executable = environment_python(self.device)
-        if not all(p.exists() for p in (executable, SOURCE, WEIGHT, MANIFEST)):
+        weight, manifest = (STR_WEIGHT, STR_MANIFEST) if self.name == "strnet2" else (WEIGHT, MANIFEST)
+        if not all(p.exists() for p in (executable, SOURCE, weight, manifest)):
+            if self.name == "strnet2":
+                raise RuntimeError("STRnet2 未安装，请先运行 setup_strnet2.bat")
             raise RuntimeError("AI 未安装，请先运行 setup_ai.bat 或 python setup_ai.py")
         return executable
 
     def metadata(self):
-        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        manifest = json.loads((STR_MANIFEST if self.name == "strnet2" else MANIFEST).read_text(encoding="utf-8"))
         return {"engine": self.name, "threshold": self.threshold, "mode": self.mode,
-                "tile": self.tile, "halo": 106 if self.preset == "upstream" and self.tile == 512 else 64,
-                "preset": self.preset, "illumination": self.illumination,
+                "tile": self.tile, "halo": tile_halo(self.tile, self.preset),
+                "preset": self.preset, "illumination": self.preprocessing == "normalize",
+                "preprocessing": self.preprocessing, "window": self.window, "offset": self.offset,
+                "sauvola_k": self.sauvola_k, "stitch": self.stitch,
                 "mask_semantics": "handwriting_mean_direct_v2", "revision": REVISION,
                 "weight_sha256": manifest["weight_sha256"], "device": self.device, "cpu_threads_requested": self.threads if self.device == "cpu" else None}
 
@@ -112,14 +113,14 @@ class StraidrEngine:
             metrics = Path(temp) / "performance.json"
             raw = Path(temp) / "ai_raw.png"
             score_path = Path(temp) / "score.npy"
-            model_input = normalize_illumination(image) if self.illumination else None
+            model_input = preprocess(image, self.preprocessing, self.window, self.offset, self.sauvola_k) if self.preprocessing != "none" else None
             Image.fromarray(image).save(source)
             check_cancel(cancel)
             command = [str(python), "-B", "-u", str(ROOT / "ai_worker.py"), "--input", str(source),
                        "--output", str(output), "--mask", str(mask), "--threshold", str(self.threshold),
                        "--mode", self.mode, "--tile", str(self.tile), "--device", self.device,
                        "--threads", str(self.threads), "--metrics", str(metrics),
-                       "--raw-output", str(raw), "--score-output", str(score_path), "--preset", self.preset]
+                       "--raw-output", str(raw), "--score-output", str(score_path), "--preset", self.preset, "--model", self.name, "--stitch", self.stitch]
             if model_input is not None:
                 model_path = Path(temp) / "model_input.png"
                 Image.fromarray(model_input).save(model_path)

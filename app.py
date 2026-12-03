@@ -1,6 +1,8 @@
 import os
 import time
 import threading
+from dataclasses import replace
+from PIL import Image
 from pathlib import Path
 
 os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
@@ -9,7 +11,9 @@ import gradio as gr
 from lab.engines import ColorEngine
 from lab.ai_engine import StraidrEngine, stop_active_workers, gpu_validated
 from lab.lifecycle import cleanup_instances
-from lab.experiment import preview, run_batch
+from lab.experiment import preview, run_batch, load_image
+from lab.preprocess import preprocess, resize_for_processing, METHODS
+from lab.recompose import preview_cached, export_cached
 
 ROOT = Path(__file__).resolve().parent / "results"
 _job_lock = threading.Lock()
@@ -28,6 +32,43 @@ def show_page(state, selected, x, y, zoom, kind):
     if not state or selected not in state["pages"]:
         return None, None, None
     return preview(Path(state["folder"]) / selected, x, y, zoom, kind)
+
+
+PREPROCESS_CHOICES = [("不处理", "none"), ("光照均衡", "normalize"), ("灰度化", "gray"),
+                      ("局部对比度 CLAHE", "clahe"), ("Otsu 二值化", "otsu"),
+                      ("高斯自适应二值化", "adaptive"), ("Sauvola 二值化", "sauvola")]
+
+
+def preview_input(files, max_edge, method, window, offset, k):
+    if not files:
+        return None
+    try:
+        image = resize_for_processing(load_image(Path(files[0])), int(max_edge))
+        out = Image.fromarray(preprocess(image, method, int(window), int(offset), float(k)))
+        out.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        return out
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def selected_page(state, selected):
+    if not state or selected not in state["pages"]:
+        raise gr.Error("请先选择已完成的 AI 结果页")
+    return Path(state["folder"]) / selected
+
+
+def preview_variant(state, selected, threshold, mode, x, y, zoom):
+    try:
+        return preview_cached(selected_page(state, selected), float(threshold), mode, x, y, zoom)
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def save_variant(state, selected, threshold, mode):
+    try:
+        return str(export_cached(selected_page(state, selected), ROOT, float(threshold), mode))
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
 
 
 def progress_reporter(progress):
@@ -69,7 +110,7 @@ def progress_reporter(progress):
     return report
 
 
-def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, preset, illumination, x, y, zoom, kind, progress=gr.Progress()):
+def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, preset, preprocessing, window, offset, k, stitch, compare_methods, x, y, zoom, kind, progress=gr.Progress()):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
@@ -79,15 +120,24 @@ def process(files, engine_name, colors, strength, dilation, threshold, mode, til
         cancel = threading.Event()
         _active_cancel = cancel
     try:
-        if engine_name == "straidr":
-            engine = StraidrEngine(float(threshold), mode, int(tile), device=device, threads=int(threads), preset=preset, illumination=bool(illumination))
+        comparison_engines = None
+        paths = [Path(f) for f in files]
+        if engine_name in ("straidr", "strnet2"):
+            engine = StraidrEngine(float(threshold), mode, int(tile), name=engine_name, device=device, threads=int(threads), preset=preset,
+                                   preprocessing=preprocessing, window=int(window), offset=int(offset), sauvola_k=float(k), stitch=stitch)
             engine.python()
+            if compare_methods:
+                pairs = [(path, replace(engine, preprocessing=method)) for path in paths for method in compare_methods]
+                paths = [path for path, _ in pairs]
+                comparison_engines = [candidate for _, candidate in pairs]
         else:
+            if compare_methods:
+                raise ValueError("多方案对比仅支持 AI 引擎")
             if not colors:
                 raise ValueError("请至少选择一种颜色")
             engine = ColorEngine(tuple(colors), int(strength), int(dilation))
-        folder, rows, archive = run_batch([Path(f) for f in files], engine, ROOT, progress=progress_reporter(progress),
-                                          max_edge=int(max_edge), cancel=cancel)
+        folder, rows, archive = run_batch(paths, engine, ROOT, progress=progress_reporter(progress),
+                                          max_edge=int(max_edge), cancel=cancel, comparison_engines=comparison_engines)
     except Exception as exc:
         raise gr.Error(str(exc)) from exc
     finally:
@@ -97,7 +147,7 @@ def process(files, engine_name, colors, strength, dilation, threshold, mode, til
     state = {"folder": str(folder), "pages": pages}
     selected = pages[0] if pages else None
     table = [[r["page"], r["source_name"], r["status"], (r.get("performance") or {}).get("device", r.get("engine", "")),
-              r.get("seconds"), (r.get("performance") or {}).get("model_load_seconds"), (r.get("performance") or {}).get("inference_seconds"),
+              (r.get("parameters") or {}).get("preprocessing", ""), r.get("seconds"), (r.get("performance") or {}).get("model_load_seconds"), (r.get("performance") or {}).get("inference_seconds"),
               (r.get("performance") or {}).get("tiles"), r.get("mask_pixels"), r.get("changed_pixels"), r.get("error", "")] for r in rows]
     status = f"{'已取消' if any(r['status'] in ('cancelled', 'skipped') for r in rows) else '处理结束'} · 成功 {len(pages)}/{len(rows)} 页"
     return state, gr.update(choices=pages, value=selected), str(archive), table, *show_page(state, selected, x, y, zoom, kind), status
@@ -108,11 +158,11 @@ def build_app():
         gr.Markdown("# KitsuneScan Lab\n本地去手写验证 · AI 适用于黑笔等手写，结果必须与原图核对。")
         state = gr.State()
         files = gr.File(label="选择图片（最多 20 张）", file_count="multiple", file_types=["image"], type="filepath")
-        engine_name = gr.Radio([("AI 黑笔 / 通用手写（STRAIDR）", "straidr"), ("OpenCV 红蓝笔", "opencv")], value="straidr", label="处理引擎")
+        engine_name = gr.Radio([("AI STRAIDR", "straidr"), ("AI STRnet2（需安装第二模型）", "strnet2"), ("OpenCV 红蓝笔", "opencv")], value="straidr", label="处理引擎")
         with gr.Row():
             threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
             mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
-            tile = gr.Radio([("512 像素", 512), ("256 像素（低内存）", 256)], value=512, label="AI 分块")
+            tile = gr.Radio([("256（低内存）", 256), ("512", 512), ("768（实验）", 768), ("1024（实验）", 1024)], value=512, label="AI 分块")
         with gr.Row():
             device = gr.Radio([("自动（已验证 GPU 优先）", "auto"), ("CPU", "cpu"), ("CUDA GPU", "gpu")],
                               value="auto", label="AI 推理设备")
@@ -123,8 +173,18 @@ def build_app():
         with gr.Row():
             preset = gr.Radio([("快速（单次推理）", "fast"), ("上游风格（镜像填充＋水平翻转）", "upstream")],
                               value="fast", label="AI 推理方式")
-            illumination = gr.Checkbox(value=False, label="实验：纸面光照均衡（仅模型输入）")
+            stitch = gr.Radio([("加权融合（默认）", "blend"), ("中心直接拼接", "crop")], value="blend", label="分块拼接")
+        with gr.Accordion("文档预处理与方案对比", open=True):
+            preprocessing = gr.Radio(PREPROCESS_CHOICES, value="none", label="仅 AI 模型输入")
+            with gr.Row():
+                window = gr.Slider(11, 151, step=2, value=51, label="局部窗口（自适应 / Sauvola）")
+                offset = gr.Slider(0, 30, step=1, value=10, label="自适应阈值偏移")
+                k = gr.Slider(0, 0.5, step=0.05, value=0.2, label="Sauvola k")
+            input_preview = gr.Image(label="首张图片预处理预览（实际处理尺寸计算）", interactive=False, format="png")
+            preview_btn = gr.Button("预览预处理（无需 AI）")
+            compare_methods = gr.CheckboxGroup(PREPROCESS_CHOICES, value=[], label="批量对比预处理（选中时替代单选；总任务最多20）")
         gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
+        gr.Markdown("STRnet2 GPU：" + ("已验证" if gpu_validated("strnet2") else "未验证，运行 setup_strnet2.bat"))
         with gr.Row():
             colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=["red", "blue"], label="擦除颜色")
             strength = gr.Slider(0, 100, value=50, step=1, label="识别强度")
@@ -138,14 +198,31 @@ def build_app():
             zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率")
             x = gr.Slider(0, 100, value=50, label="中心 X (%)")
             y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
-            kind = gr.Radio([("识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("光照均衡后的模型输入", "model_input")], value="mask", label="诊断图类型")
+            kind = gr.Radio([("识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("预处理后的模型输入", "model_input")], value="mask", label="诊断图类型")
         with gr.Row():
             original = gr.Image(label="处理前图片", interactive=False, format="png")
             result = gr.Image(label="处理结果", interactive=False, format="png")
             mask = gr.Image(label="诊断图", interactive=False, format="png")
         archive = gr.File(label="下载处理结果 ZIP", interactive=False)
-        table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "错误"], interactive=False)
-        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, preset, illumination, x, y, zoom, kind], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full")
+        table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "预处理", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "错误"], interactive=False)
+        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, preset, preprocessing, window, offset, k, stitch, compare_methods, x, y, zoom, kind], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full")
+        with gr.Accordion("免重新推理：当前结果页重新合成", open=False):
+            variant_mode = gr.Radio([("保护模式", "masked"), ("完整模型输出", "full")], value="masked", label="合成方式")
+            variant_threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="重新合成阈值")
+            variant_preview = gr.Button("预览重新合成")
+            with gr.Row():
+                variant_result = gr.Image(label="重新合成结果", interactive=False, format="png")
+                variant_mask = gr.Image(label="重新合成 Mask", interactive=False, format="png")
+            variant_save = gr.Button("另存当前页 ZIP（不覆盖旧结果）")
+            variant_zip = gr.File(label="重新合成 ZIP", interactive=False)
+        inputs = [files, max_edge, preprocessing, window, offset, k]
+        preview_btn.click(preview_input, inputs, input_preview, queue=False)
+        for control in (files, max_edge, preprocessing):
+            control.change(preview_input, inputs, input_preview, queue=False)
+        for control in (window, offset, k):
+            control.release(preview_input, inputs, input_preview, queue=False)
+        variant_preview.click(preview_variant, [state, page, variant_threshold, variant_mode, x, y, zoom], [variant_result, variant_mask], queue=False)
+        variant_save.click(save_variant, [state, page, variant_threshold, variant_mode], variant_zip)
         cancel_button.click(cancel_current, outputs=status, queue=False, show_progress="hidden")
         for control in (page, x, y, zoom, kind):
             control.change(show_page, [state, page, x, y, zoom, kind], [original, result, mask], queue=False)

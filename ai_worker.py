@@ -13,22 +13,34 @@ sys.dont_write_bytecode = True
 import numpy as np
 from PIL import Image
 
-from lab.ai_config import SOURCE, WEIGHT, MANIFEST, REVISION
+from lab.recompose import apply_policy
+from lab.ai_config import SOURCE, WEIGHT, MANIFEST, REVISION, STR_WEIGHT, STR_MANIFEST, TILE_SIZES, tile_halo
 
 
 def report_progress(stage, done=0, total=0):
     print("KITSUNESCAN_PROGRESS " + json.dumps({"stage": stage, "done": done, "total": total}), flush=True)
 
 
-def tiled_predict(image, predict, tile=512, halo=64, progress=None, padding="edge"):
+def tiled_predict(image, predict, tile=512, halo=64, progress=None, padding="edge", stitch="crop"):
     if tile % 128 or halo < 0 or tile <= 2 * halo:
         raise ValueError("Invalid tile size/halo")
+    if stitch not in ("crop", "blend"):
+        raise ValueError("Invalid stitching mode")
     height, width = image.shape[:2]
     step = tile - 2 * halo
     # Edge padding works for very narrow images too.
     padded = np.pad(image, ((halo, halo + (-height % step)), (halo, halo + (-width % step)), (0, 0)), mode=padding)
     output = np.empty_like(image)
     probability = np.empty((height, width), dtype=np.float32)
+    margin = min(48, halo // 2) if stitch == "blend" else 0
+    if margin:
+        sums = np.zeros((height, width, 4), np.float32)
+        weights = np.zeros((height, width), np.float32)
+        axis = np.ones(step + 2 * margin, np.float32)
+        ramp = (np.arange(2 * margin, dtype=np.float32) + 0.5) / (2 * margin)
+        axis[:2 * margin] = ramp
+        axis[-2 * margin:] = ramp[::-1]
+        window = axis[:, None] * axis[None, :]
     total = ((height + step - 1) // step) * ((width + step - 1) // step)
     done = 0
     if progress:
@@ -42,11 +54,28 @@ def tiled_predict(image, predict, tile=512, halo=64, progress=None, padding="edg
             if not np.isfinite(score).all():
                 raise ValueError("Nonfinite model mask")
             ch, cw = min(step, height - y), min(step, width - x)
-            output[y:y + ch, x:x + cw] = restored[halo:halo + ch, halo:halo + cw]
-            probability[y:y + ch, x:x + cw] = score[halo:halo + ch, halo:halo + cw]
+            if margin:
+                y0, y1 = max(0, y - margin), min(height, y + step + margin)
+                x0, x1 = max(0, x - margin), min(width, x + step + margin)
+                yy, xx = y0 - y + halo, x0 - x + halo
+                hh, ww = y1 - y0, x1 - x0
+                wy, wx = y0 - y + margin, x0 - x + margin
+                weight = window[wy:wy + hh, wx:wx + ww]
+                sums[y0:y1, x0:x1, :3] += restored[yy:yy + hh, xx:xx + ww] * weight[..., None]
+                sums[y0:y1, x0:x1, 3] += score[yy:yy + hh, xx:xx + ww] * weight
+                weights[y0:y1, x0:x1] += weight
+            else:
+                output[y:y + ch, x:x + cw] = restored[halo:halo + ch, halo:halo + cw]
+                probability[y:y + ch, x:x + cw] = score[halo:halo + ch, halo:halo + cw]
             done += 1
             if progress:
                 progress("tiles", done, total)
+    if margin:
+        # Normalize in strips to avoid a second full-sized float RGB allocation.
+        for y in range(0, height, 128):
+            sl = slice(y, min(height, y + 128))
+            output[sl] = np.rint(sums[sl, :, :3] / weights[sl, :, None]).clip(0, 255).astype(np.uint8)
+            probability[sl] = (sums[sl, :, 3] / weights[sl]).clip(0, 1)
     return output, probability
 
 
@@ -60,27 +89,32 @@ def handwriting_score(mask):
     return np.clip(mask.mean(axis=0), 0, 1)
 
 
-def load_predictor(device="cpu", threads=1, horizontal_flip=False):
+def load_predictor(device="cpu", threads=1, horizontal_flip=False, model_name="straidr"):
     if device == "cpu":
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "FLAGS_paddle_num_threads"):
             os.environ[key] = str(threads)
     import paddle
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    weight, manifest_path = (STR_WEIGHT, STR_MANIFEST) if model_name == "strnet2" else (WEIGHT, MANIFEST)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest["revision"] != REVISION:
         raise RuntimeError("Unexpected model source revision")
-    with WEIGHT.open("rb") as stream:
+    with weight.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != manifest["weight_sha256"]:
             raise RuntimeError("Weight integrity check failed")
     sys.path.insert(0, str(SOURCE))
-    from models.sa_aidr import STRAIDR
     if device == "gpu":
         if not paddle.is_compiled_with_cuda() or paddle.device.cuda.device_count() < 1:
             raise RuntimeError("CUDA GPU is unavailable")
         paddle.set_device("gpu:0")
     else:
         paddle.set_device("cpu")
-    model = STRAIDR(num_c=96)
-    weights = paddle.load(str(WEIGHT))
+    if model_name == "strnet2":
+        from models.sa_gan import STRnet2
+        model = STRnet2(3)
+    else:
+        from models.sa_aidr import STRAIDR
+        model = STRAIDR(num_c=96)
+    weights = paddle.load(str(weight))
     expected = model.state_dict()
     if set(weights) != set(expected) or any(tuple(weights[k].shape) != tuple(expected[k].shape) for k in expected):
         raise RuntimeError("Checkpoint keys/shapes do not match model")
@@ -104,18 +138,6 @@ def load_predictor(device="cpu", threads=1, horizontal_flip=False):
                      "cpu_threads_requested": threads if device == "cpu" else None}
 
 
-def apply_policy(image, restored, score, threshold, mode):
-    mask = score >= threshold
-    if mode == "masked":
-        result = image.copy()
-        result[mask] = restored[mask]
-    elif mode == "full":
-        result = restored
-    else:
-        raise ValueError("Unknown output mode")
-    return result, mask.astype(np.uint8) * 255
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--smoke", action="store_true")
@@ -131,7 +153,9 @@ def main():
     parser.add_argument("--score-output", type=Path)
     parser.add_argument("--model-input", type=Path)
     parser.add_argument("--preset", choices=["fast", "upstream"], default="fast")
-    parser.add_argument("--tile", type=int, choices=[256, 512], default=512)
+    parser.add_argument("--tile", type=int, choices=TILE_SIZES, default=512)
+    parser.add_argument("--model", choices=["straidr", "strnet2"], default="straidr")
+    parser.add_argument("--stitch", choices=["crop", "blend"], default="crop")
     args = parser.parse_args()
     if not 0 <= args.threshold <= 1:
         parser.error("threshold out of range")
@@ -139,7 +163,7 @@ def main():
         parser.error("threads out of range")
     report_progress("loading")
     started = time.perf_counter()
-    predict, metrics = load_predictor(args.device, args.threads, args.preset == "upstream")
+    predict, metrics = load_predictor(args.device, args.threads, args.preset == "upstream", args.model)
     metrics["model_load_seconds"] = round(time.perf_counter() - started, 6)
     if args.smoke:
         size = args.tile if args.device == "gpu" else 128
@@ -161,10 +185,10 @@ def main():
             model_input = np.array(source.convert("RGB"))
         if model_input.shape != image.shape:
             raise ValueError("Model input dimensions must match source")
-    halo = 106 if args.preset == "upstream" and args.tile == 512 else 64
+    halo = tile_halo(args.tile, args.preset)
     padding = "reflect" if args.preset == "upstream" else "edge"
     started = time.perf_counter()
-    restored, score = tiled_predict(model_input, predict, args.tile, halo, report_progress, padding)
+    restored, score = tiled_predict(model_input, predict, args.tile, halo, report_progress, padding, args.stitch)
     metrics["inference_seconds"] = round(time.perf_counter() - started, 6)
     step = args.tile - 2 * halo
     metrics["tiles"] = ((image.shape[0] + step - 1) // step) * ((image.shape[1] + step - 1) // step)

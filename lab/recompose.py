@@ -1,0 +1,87 @@
+"""Re-use immutable local inference artifacts without launching any model."""
+import json
+import shutil
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image
+
+
+def apply_policy(image, restored, score, threshold, mode):
+    if not 0 <= threshold <= 1:
+        raise ValueError("Invalid threshold")
+    mask = score >= threshold
+    if mode == "masked":
+        result = image.copy()
+        result[mask] = restored[mask]
+    elif mode == "full":
+        result = restored
+    else:
+        raise ValueError("Unknown output mode")
+    return result, mask.astype(np.uint8) * 255
+
+
+def cached_inputs(page):
+    page = Path(page)
+    meta = json.loads((page / "metadata.json").read_text(encoding="utf-8"))
+    if meta.get("parameters", {}).get("mask_semantics") != "handwriting_mean_direct_v2":
+        raise ValueError("该结果没有兼容的 AI 识别分数，请重新推理")
+    score = np.load(page / "score.npy", allow_pickle=False, mmap_mode="r")
+    if score.ndim != 2 or score.dtype != np.float32:
+        raise ValueError("Invalid cached score")
+    return meta, score
+
+
+def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
+    _, score = cached_inputs(page)
+    h, w = score.shape
+    cw, ch = max(1, round(w / zoom)), max(1, round(h / zoom))
+    left = max(0, min(w - cw, round(x / 100 * w - cw / 2)))
+    top = max(0, min(h - ch, round(y / 100 * h - ch / 2)))
+    bounds = (left, top, left + cw, top + ch)
+    with Image.open(page / "original.png") as source, Image.open(page / "ai_raw.png") as raw:
+        if source.size != (w, h) or raw.size != (w, h):
+            raise ValueError("Cached dimensions mismatch")
+        original = np.array(source.convert("RGB").crop(bounds))
+        restored = np.array(raw.convert("RGB").crop(bounds))
+    result, mask = apply_policy(original, restored, score[top:top + ch, left:left + cw], threshold, mode)
+    outputs = [Image.fromarray(result), Image.fromarray(mask)]
+    for image, resampling in zip(outputs, (Image.Resampling.LANCZOS, Image.Resampling.NEAREST)):
+        image.thumbnail((1600, 1600), resampling)
+    return tuple(outputs)
+
+
+def export_cached(page, root, threshold, mode):
+    started = time.perf_counter()
+    meta, score = cached_inputs(page)
+    with Image.open(page / "original.png") as source, Image.open(page / "ai_raw.png") as raw:
+        original = np.array(source.convert("RGB"))
+        restored = np.array(raw.convert("RGB"))
+    if original.shape != restored.shape or original.shape[:2] != score.shape or not np.isfinite(score).all():
+        raise ValueError("Invalid cached inference artifacts")
+    result, mask = apply_policy(original, restored, score, threshold, mode)
+    changed = np.any(original != result, axis=2).astype(np.uint8) * 255
+    folder = Path(root) / ("recompose-" + uuid4().hex)
+    dest = folder / "page-001"
+    folder.mkdir(parents=True)
+    archive = folder.with_suffix(".zip")
+    try:
+        shutil.copytree(page, dest)
+        for name, array in (("result", result), ("mask", mask), ("changed", changed)):
+            Image.fromarray(array).save(dest / f"{name}.png")
+        meta["recomposed_from"] = f"{page.parent.name}/{page.name}"
+        meta["original_inference_seconds"] = meta.get("original_inference_seconds", meta.get("seconds"))
+        meta["parameters"].update({"threshold": threshold, "mode": mode})
+        meta.update({"page": dest.name, "seconds": round(time.perf_counter() - started, 6),
+                     "recomposed_without_inference": True, "mask_pixels": int(np.count_nonzero(mask)),
+                     "changed_pixels": int(np.count_nonzero(changed))})
+        (dest / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        (folder / "summary.json").write_text(json.dumps([meta], ensure_ascii=False, indent=2), encoding="utf-8")
+        archive = Path(shutil.make_archive(str(folder), "zip", root_dir=folder))
+        return archive
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        archive.unlink(missing_ok=True)
+        raise
