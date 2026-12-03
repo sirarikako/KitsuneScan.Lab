@@ -7,6 +7,9 @@ import time
 import sys
 from pathlib import Path
 
+# Direct invocations also must not dirty the shared upstream checkout.
+sys.dont_write_bytecode = True
+
 import numpy as np
 from PIL import Image
 
