@@ -107,3 +107,14 @@ def test_ui_build_and_cancel(monkeypatch):
     monkeypatch.setattr(app, "_active_cancel", event)
     assert "正在取消" in app.cancel_current()
     assert event.is_set()
+
+
+def test_missing_diagnostic_for_color_engine(tmp_path):
+    from lab.experiment import preview
+    path = tmp_path / "sample.png"
+    Image.new("RGB", (20, 15), "white").save(path)
+    folder, rows, archive = run_batch([path], ColorEngine(), tmp_path / "results")
+    assert rows[0]["status"] == "ok"
+    original, result, diagnostic = preview(folder / "page-001", 50, 50, 1, "score")
+    assert original.size == result.size == (20, 15)
+    assert diagnostic is None
