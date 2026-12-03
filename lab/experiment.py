@@ -58,6 +58,7 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
             check_cancel(cancel)
             started = time.perf_counter()
             notify("processing")
+            check_cancel(cancel)
             result = run_pipeline(image, [engine], notify if progress else None, cancel=cancel)
             check_cancel(cancel)
             elapsed = time.perf_counter() - started
