@@ -101,3 +101,14 @@ def test_real_cpu_thread_comparison(tmp_path):
     diff = np.abs(results[0].astype(np.int16) - results[1].astype(np.int16))
     print(f"Thread output comparison: max_abs={diff.max()}, changed_pixels={np.count_nonzero(np.any(diff != 0, axis=2))}")
     # Threading may cause small numeric differences; do not assert bitwise equivalence.
+
+
+def test_upstream_stays_clean_after_real_inference():
+    import subprocess
+    from lab.ai_config import SOURCE
+
+    status = subprocess.check_output(
+        ["git", "-C", str(SOURCE), "status", "--porcelain", "--untracked-files=all"],
+        text=True,
+    )
+    assert not status.strip(), status
