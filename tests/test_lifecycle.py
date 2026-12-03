@@ -113,7 +113,8 @@ def test_gradio_uses_another_port(monkeypatch):
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
         port = occupied.getsockname()[1]
-        monkeypatch.setattr(http_server, "INITIAL_PORT", port)
+        monkeypatch.setattr(http_server, "INITIAL_PORT_VALUE", port)
+        monkeypatch.setattr(http_server, "TRY_NUM_PORTS", min(100, 65536 - port))
         monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
         with gr.Blocks(analytics_enabled=False) as demo:
             gr.Markdown("port fallback check")
