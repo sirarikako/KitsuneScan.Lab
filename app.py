@@ -84,8 +84,10 @@ def preview_stages(files, max_edge, engine_name, use_color, colors, strength, di
             color_mask = Image.fromarray(detected)
             color_mask.thumbnail((1600, 1600), Image.Resampling.NEAREST)
             status = f"彩笔候选像素：{count:,}（{count / detected.size:.3%}）"
+            if count == 0:
+                status += " · 未识别到彩笔，可调整灵敏度或算法"
             try:
-                image = color.run(image).image
+                image = color.repair(image, detected).image
                 color_image = Image.fromarray(image)
                 color_image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             except ValueError as exc:
