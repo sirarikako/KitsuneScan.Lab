@@ -51,7 +51,10 @@ def handwriting_score(mask):
     # compute_mask.py stores clean=1, but loss/Loss.py trains mm against 1-mask.
     # mm already passes through Sigmoid. The loss applies another sigmoid.
     # This is an uncalibrated handwriting score, NOT a probability.
-    return np.clip(np.asarray(mask, dtype=np.float32).mean(axis=0), 0, 1)
+    mask = np.asarray(mask, dtype=np.float32)
+    if mask.ndim != 3 or mask.shape[0] != 3 or not np.isfinite(mask).all():
+        raise ValueError("Invalid model mask")
+    return np.clip(mask.mean(axis=0), 0, 1)
 
 
 def load_predictor(device="cpu", threads=1, horizontal_flip=False):
