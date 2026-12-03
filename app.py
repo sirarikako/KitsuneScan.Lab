@@ -6,7 +6,8 @@ os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
 import gradio as gr
 
 from lab.engines import ColorEngine
-from lab.ai_engine import StraidrEngine
+from lab.ai_engine import StraidrEngine, stop_active_workers
+from lab.lifecycle import cleanup_instances
 from lab.experiment import preview, run_batch
 
 ROOT = Path(__file__).resolve().parent / "results"
@@ -109,5 +110,14 @@ def build_app():
     return demo.queue()
 
 
+def main():
+    cleanup_instances()
+    try:
+        # Let Gradio search for a free port instead of forcing 7860.
+        build_app().launch(server_name="127.0.0.1", share=False, inbrowser=True, max_file_size="40mb")
+    finally:
+        stop_active_workers()
+
+
 if __name__ == "__main__":
-    build_app().launch(server_name="127.0.0.1", server_port=7860, share=False, inbrowser=True, max_file_size="40mb")
+    main()
