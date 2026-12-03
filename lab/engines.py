@@ -103,7 +103,9 @@ class ColorEngine:
         return mask
 
     def run(self, image: np.ndarray) -> ErasureResult:
-        mask = self.detect(image)
+        return self.repair(image, self.detect(image))
+
+    def repair(self, image, mask):
         if not mask.any():
             return ErasureResult(image.copy(), mask)
         if mask.all() or (self.method != "hsv" and np.count_nonzero(mask) > mask.size * 0.4):
