@@ -9,6 +9,7 @@ import numpy as np
 class ErasureResult:
     image: np.ndarray
     mask: np.ndarray
+    performance: dict | None = None
 
 
 class Engine(Protocol):
@@ -64,13 +65,14 @@ class ColorEngine:
         return ErasureResult(output, mask)
 
 
-def run_pipeline(image: np.ndarray, engines: list[Engine], progress=None) -> ErasureResult:
+def run_pipeline(image: np.ndarray, engines: list[Engine], progress=None, cancel=None) -> ErasureResult:
     validate_image(image)
     current = image.copy()
     combined = np.zeros(image.shape[:2], dtype=np.uint8)
+    performance = None
     for engine in engines:
-        if progress is not None and hasattr(engine, "run_with_progress"):
-            result = engine.run_with_progress(current, progress)
+        if hasattr(engine, "run_with_progress") and (progress is not None or cancel is not None):
+            result = engine.run_with_progress(current, progress, cancel=cancel)
         else:
             result = engine.run(current)
         validate_image(result.image)
@@ -78,7 +80,8 @@ def run_pipeline(image: np.ndarray, engines: list[Engine], progress=None) -> Era
             raise ValueError(f"{engine.name}: invalid result dimensions or mask")
         combined = np.maximum(combined, (result.mask != 0).astype(np.uint8) * 255)
         current = result.image
-    return ErasureResult(current, combined)
+        performance = result.performance
+    return ErasureResult(current, combined, performance)
 
 
 def difference_mask(before: np.ndarray, after: np.ndarray) -> np.ndarray:
