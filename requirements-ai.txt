@@ -1,4 +1,6 @@
 paddlepaddle==2.6.2
 numpy==1.26.4
 Pillow==11.3.0
-protobuf==3.20.3
+# PaddlePaddle 2.6.2 requires protobuf <= 3.20.2 on Windows.
+protobuf==3.20.2; platform_system == "Windows"
+protobuf==3.20.3; platform_system != "Windows"
