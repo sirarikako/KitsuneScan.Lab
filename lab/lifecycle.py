@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 import re
-import time
 
 import psutil
 
@@ -88,7 +87,7 @@ def cleanup_instances(root=ROOT):
     # Never interfere with a newer concurrently launched server or its workers.
     after = scan()
     live_apps = {p.pid for p, kind, _ in after if kind == "app"}
-    live_apps.update(excluded)
+    live_apps.add(current.pid)
     workers = []
     for process, kind, created in after:
         if kind != "worker":
@@ -96,7 +95,7 @@ def cleanup_instances(root=ROOT):
         try:
             if any(parent.pid in live_apps for parent in process.parents()):
                 continue
-            if created <= cutoff or any(p.pid in stopped for p in process.parents()):
+            if created <= cutoff or live_apps == {current.pid}:
                 workers.append(process)
         except IGNORED:
             continue
