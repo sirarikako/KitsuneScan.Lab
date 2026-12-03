@@ -17,13 +17,13 @@ def report_progress(stage, done=0, total=0):
     print("KITSUNESCAN_PROGRESS " + json.dumps({"stage": stage, "done": done, "total": total}), flush=True)
 
 
-def tiled_predict(image, predict, tile=512, halo=64, progress=None):
+def tiled_predict(image, predict, tile=512, halo=64, progress=None, padding="edge"):
     if tile % 128 or halo < 0 or tile <= 2 * halo:
         raise ValueError("Invalid tile size/halo")
     height, width = image.shape[:2]
     step = tile - 2 * halo
     # Edge padding works for very narrow images too.
-    padded = np.pad(image, ((halo, halo + (-height % step)), (halo, halo + (-width % step)), (0, 0)), mode="edge")
+    padded = np.pad(image, ((halo, halo + (-height % step)), (halo, halo + (-width % step)), (0, 0)), mode=padding)
     output = np.empty_like(image)
     probability = np.empty((height, width), dtype=np.float32)
     total = ((height + step - 1) // step) * ((width + step - 1) // step)
@@ -47,7 +47,14 @@ def tiled_predict(image, predict, tile=512, halo=64, progress=None):
     return output, probability
 
 
-def load_predictor(device="cpu", threads=1):
+def handwriting_score(mask):
+    # compute_mask.py stores clean=1, but loss/Loss.py trains mm against 1-mask.
+    # mm already passes through Sigmoid. The loss applies another sigmoid.
+    # This is an uncalibrated handwriting score, NOT a probability.
+    return np.clip(np.asarray(mask, dtype=np.float32).mean(axis=0), 0, 1)
+
+
+def load_predictor(device="cpu", threads=1, horizontal_flip=False):
     if device == "cpu":
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "FLAGS_paddle_num_threads"):
             os.environ[key] = str(threads)
@@ -78,10 +85,13 @@ def load_predictor(device="cpu", threads=1):
         tensor = paddle.to_tensor(np.ascontiguousarray(patch.transpose(2, 0, 1)[None], dtype=np.float32) / 255.0)
         with paddle.no_grad():
             outputs = model(tensor)
-        rgb = outputs[3].numpy()[0].transpose(1, 2, 0)
-        # Training masks use 0 for erased regions, 1 for clean pixels.
-        score = 1.0 - outputs[4].numpy()[0].mean(axis=0)
-        if not np.isfinite(rgb).all():
+            rgb = outputs[3].numpy()[0].transpose(1, 2, 0)
+            score = handwriting_score(outputs[4].numpy()[0])
+            if horizontal_flip:
+                flipped = model(paddle.flip(tensor, axis=[3]))
+                rgb = (rgb + flipped[3].numpy()[0].transpose(1, 2, 0)[:, ::-1]) / 2
+                score = (score + handwriting_score(flipped[4].numpy()[0])[:, ::-1]) / 2
+        if not np.isfinite(rgb).all() or not np.isfinite(score).all():
             raise ValueError("Nonfinite model output")
         return np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8), score
     return predict, {"device": paddle.get_device(), "paddle_version": paddle.__version__,
@@ -111,6 +121,10 @@ def main():
     parser.add_argument("--device", choices=["cpu", "gpu"], default="cpu")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--metrics", type=Path)
+    parser.add_argument("--raw-output", type=Path)
+    parser.add_argument("--score-output", type=Path)
+    parser.add_argument("--model-input", type=Path)
+    parser.add_argument("--preset", choices=["fast", "upstream"], default="fast")
     parser.add_argument("--tile", type=int, choices=[256, 512], default=512)
     args = parser.parse_args()
     if not 0 <= args.threshold <= 1:
@@ -119,7 +133,7 @@ def main():
         parser.error("threads out of range")
     report_progress("loading")
     started = time.perf_counter()
-    predict, metrics = load_predictor(args.device, args.threads)
+    predict, metrics = load_predictor(args.device, args.threads, args.preset == "upstream")
     metrics["model_load_seconds"] = round(time.perf_counter() - started, 6)
     if args.smoke:
         size = args.tile if args.device == "gpu" else 128
@@ -135,15 +149,31 @@ def main():
         parser.error("input, output and mask are required")
     with Image.open(args.input) as source:
         image = np.array(source.convert("RGB"))
+    model_input = image
+    if args.model_input:
+        with Image.open(args.model_input) as source:
+            model_input = np.array(source.convert("RGB"))
+        if model_input.shape != image.shape:
+            raise ValueError("Model input dimensions must match source")
+    halo = 106 if args.preset == "upstream" and args.tile == 512 else 64
+    padding = "reflect" if args.preset == "upstream" else "edge"
     started = time.perf_counter()
-    restored, score = tiled_predict(image, predict, args.tile, 64, report_progress)
+    restored, score = tiled_predict(model_input, predict, args.tile, halo, report_progress, padding)
     metrics["inference_seconds"] = round(time.perf_counter() - started, 6)
-    step = args.tile - 128
+    step = args.tile - 2 * halo
     metrics["tiles"] = ((image.shape[0] + step - 1) // step) * ((image.shape[1] + step - 1) // step)
+    metrics["model_forwards"] = metrics["tiles"] * (2 if args.preset == "upstream" else 1)
+    metrics["score_min"] = float(score.min())
+    metrics["score_max"] = float(score.max())
+    metrics["score_mean"] = float(score.mean())
     result, mask = apply_policy(image, restored, score, args.threshold, args.mode)
     report_progress("saving")
     Image.fromarray(result).save(args.output)
     Image.fromarray(mask).save(args.mask)
+    if args.raw_output:
+        Image.fromarray(restored).save(args.raw_output)
+    if args.score_output:
+        np.save(args.score_output, score.astype(np.float32), allow_pickle=False)
     if args.metrics:
         args.metrics.write_text(json.dumps(metrics), encoding="utf-8")
 
