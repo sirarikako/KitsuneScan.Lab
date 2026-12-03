@@ -47,6 +47,7 @@ def test_real_ai_batch(tmp_path, tile, mode, size, preset, illumination):
     assert rows[0]["parameters"]["mode"] == mode
     assert rows[0]["parameters"]["mask_semantics"] == "handwriting_mean_direct_v2"
     assert rows[0]["parameters"]["preset"] == preset
+    assert rows[0]["parameters"]["stitch"] == "blend"
     performance = rows[0]["performance"]
     assert performance["device"].startswith(device)
     assert performance["cpu_threads_requested"] == (threads if device == "cpu" else None)
@@ -112,3 +113,28 @@ def test_upstream_stays_clean_after_real_inference():
         text=True,
     )
     assert not status.strip(), status
+
+
+def test_second_real_model(tmp_path):
+    from lab.ai_engine import gpu_validated
+    device = os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu")
+    if device == "gpu" and not gpu_validated("strnet2"):
+        pytest.skip("Run setup_strnet2.bat on GPU before second-model GPU verification")
+    source = tmp_path / "second.png"
+    image = Image.new("RGB", (137, 97), "white")
+    ImageDraw.Draw(image).line((15, 20, 80, 60), fill="black", width=3)
+    image.save(source)
+    engine = StraidrEngine(name="strnet2", tile=256, device=device, threads=2,
+                           preprocessing="sauvola", stitch="blend")
+    folder, rows, archive = run_batch([source], engine, tmp_path / "results")
+    assert rows[0]["status"] == "ok", rows
+    assert rows[0]["engine"] == "strnet2"
+    assert rows[0]["performance"]["device"].startswith(device)
+    assert rows[0]["parameters"]["preprocessing"] == "sauvola"
+    page = folder / "page-001"
+    score = np.load(page / "score.npy", allow_pickle=False)
+    assert score.shape == (97, 137) and np.isfinite(score).all()
+    with Image.open(page / "mask.png") as mask:
+        assert np.array_equal(np.array(mask) > 0, score >= 0.5)
+    assert (page / "model_input.png").exists()
+    print(f"STRnet2 real inference: {rows[0]['performance']}")
