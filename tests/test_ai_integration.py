@@ -138,3 +138,37 @@ def test_second_real_model(tmp_path):
         assert np.array_equal(np.array(mask) > 0, score >= 0.5)
     assert (page / "model_input.png").exists()
     print(f"STRnet2 real inference: {rows[0]['performance']}")
+
+
+def test_real_color_first_pipeline(tmp_path):
+    from lab.engines import ColorEngine
+    from lab.preprocess import preprocess
+    from lab.recompose import preview_cached
+    device = os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu")
+    image = np.full((97, 137, 3), 185, np.uint8)
+    image[10:13, 10:120] = (165, 145, 145)
+    image[40:43, 15:115] = (50, 50, 50)
+    source = tmp_path / "color.png"
+    Image.fromarray(image).save(source)
+    color = ColorEngine(colors=("red",), method="combined")
+    expected = color.run(image)
+    assert expected.mask.any()
+    engine = StraidrEngine(tile=256, device=device, threads=2, mode="masked", preprocessing="adaptive",
+                           window=101, color=color)
+    folder, rows, archive = run_batch([source], engine, tmp_path / "results")
+    assert rows[0]["status"] == "ok", rows
+    page = folder / "page-001"
+    def read(name):
+        with Image.open(page / (name + ".png")) as img:
+            return np.array(img)
+    assert np.array_equal(read("original"), image)
+    assert np.array_equal(read("color_result"), expected.image)
+    assert np.array_equal(read("color_mask"), expected.mask)
+    assert np.array_equal(read("model_input"), preprocess(expected.image, "adaptive", 101, 10, 0.2))
+    assert np.array_equal(read("mask"), np.maximum(read("ai_mask"), expected.mask))
+    assert np.array_equal(read("result")[read("mask") == 0], image[read("mask") == 0])
+    assert rows[0]["parameters"]["color_preerase"]["method"] == "combined"
+    result, mask = preview_cached(page, 0.5, "masked")
+    assert np.array_equal(np.array(result), read("result"))
+    assert np.array_equal(np.array(mask), read("mask"))
+    assert rows[0]["performance"]["color_mask_pixels"] == int(np.count_nonzero(expected.mask))
