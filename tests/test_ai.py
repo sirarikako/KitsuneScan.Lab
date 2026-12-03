@@ -28,3 +28,32 @@ def test_ai_options():
     import pytest
     with pytest.raises(ValueError):
         StraidrEngine(threshold=2)
+
+
+def test_real_tile_progress_counts():
+    image = np.zeros((257, 389, 3), dtype=np.uint8)
+    events = []
+    tiled_predict(image, lambda p: (p.copy(), np.zeros(p.shape[:2], np.float32)),
+                  256, 64, lambda *event: events.append(event))
+    assert events == [("tiles", i, 12) for i in range(13)]
+
+
+def test_worker_streams_and_reports_errors():
+    import sys
+    import pytest
+    from lab.ai_engine import run_worker
+    events = []
+    code = 'print(\'KITSUNESCAN_PROGRESS {"stage":"tiles","done":1,"total":2}\', flush=True)'
+    run_worker([sys.executable, "-u", "-c", code], lambda *event: events.append(event))
+    assert events == [("tiles", 1, 2)]
+    with pytest.raises(RuntimeError, match="example failure"):
+        run_worker([sys.executable, "-c", "import sys; print('example failure'); sys.exit(1)"])
+
+
+def test_worker_timeout():
+    import subprocess
+    import sys
+    import pytest
+    from lab.ai_engine import run_worker
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_worker([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.2)

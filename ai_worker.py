@@ -11,7 +11,11 @@ from PIL import Image
 from lab.ai_config import SOURCE, WEIGHT, MANIFEST, REVISION
 
 
-def tiled_predict(image, predict, tile=512, halo=64):
+def report_progress(stage, done=0, total=0):
+    print("KITSUNESCAN_PROGRESS " + json.dumps({"stage": stage, "done": done, "total": total}), flush=True)
+
+
+def tiled_predict(image, predict, tile=512, halo=64, progress=None):
     if tile % 128 or halo < 0 or tile <= 2 * halo:
         raise ValueError("Invalid tile size/halo")
     height, width = image.shape[:2]
@@ -20,6 +24,10 @@ def tiled_predict(image, predict, tile=512, halo=64):
     padded = np.pad(image, ((halo, halo + (-height % step)), (halo, halo + (-width % step)), (0, 0)), mode="edge")
     output = np.empty_like(image)
     probability = np.empty((height, width), dtype=np.float32)
+    total = ((height + step - 1) // step) * ((width + step - 1) // step)
+    done = 0
+    if progress:
+        progress("tiles", done, total)
     for y in range(0, height, step):
         for x in range(0, width, step):
             patch = padded[y:y + tile, x:x + tile]
@@ -31,6 +39,9 @@ def tiled_predict(image, predict, tile=512, halo=64):
             ch, cw = min(step, height - y), min(step, width - x)
             output[y:y + ch, x:x + cw] = restored[halo:halo + ch, halo:halo + cw]
             probability[y:y + ch, x:x + cw] = score[halo:halo + ch, halo:halo + cw]
+            done += 1
+            if progress:
+                progress("tiles", done, total)
     return output, probability
 
 
@@ -90,6 +101,7 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.threshold <= 1:
         parser.error("threshold out of range")
+    report_progress("loading")
     predict = load_predictor()
     if args.smoke:
         image = np.full((128, 128, 3), 255, dtype=np.uint8)
@@ -103,8 +115,9 @@ def main():
         parser.error("input, output and mask are required")
     with Image.open(args.input) as source:
         image = np.array(source.convert("RGB"))
-    restored, score = tiled_predict(image, predict, args.tile, 64)
+    restored, score = tiled_predict(image, predict, args.tile, 64, report_progress)
     result, mask = apply_policy(image, restored, score, args.threshold, args.mode)
+    report_progress("saving")
     Image.fromarray(result).save(args.output)
     Image.fromarray(mask).save(args.mask)
 

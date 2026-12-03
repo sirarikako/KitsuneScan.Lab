@@ -30,7 +30,14 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
     image.save(source)
     original_bytes = source.read_bytes()
     engine = StraidrEngine(threshold=0.5, mode=mode, tile=tile)
-    folder, rows, archive = run_batch([source], engine, tmp_path / "results")
+    events = []
+    folder, rows, archive = run_batch([source], engine, tmp_path / "results",
+                                     progress=lambda *event: events.append(event))
+    step = tile - 128
+    total = ((size[0] + step - 1) // step) * ((size[1] + step - 1) // step)
+    assert [e for e in events if e[2] == "tiles"] == [(1, 1, "tiles", i, total) for i in range(total + 1)]
+    assert (1, 1, "loading", 0, 0) in events
+    assert events[-1] == (1, 1, "complete", 0, 0)
     assert rows[0]["status"] == "ok", rows
     assert source.read_bytes() == original_bytes
     assert json.loads((folder / "summary.json").read_text(encoding="utf-8")) == rows

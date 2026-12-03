@@ -1,11 +1,13 @@
 import os
+import time
 from pathlib import Path
 
 os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
 import gradio as gr
 
 from lab.engines import ColorEngine
-from lab.ai_engine import StraidrEngine
+from lab.ai_engine import StraidrEngine, stop_active_workers
+from lab.lifecycle import cleanup_instances
 from lab.experiment import preview, run_batch
 
 ROOT = Path(__file__).resolve().parent / "results"
@@ -17,7 +19,44 @@ def show_page(state, selected, x, y, zoom, kind):
     return preview(Path(state["folder"]) / selected, x, y, zoom, kind)
 
 
-def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, x, y, zoom, kind):
+def progress_reporter(progress):
+    started = time.monotonic()
+    tile_started = started
+
+    def report(page, pages, stage, done, total):
+        nonlocal tile_started
+        now = time.monotonic()
+        elapsed = int(now - started)
+        label = f"第 {page}/{pages} 张 · "
+        fraction = (page - 1) / pages
+        labels = {"reading": "读取图片", "processing": "准备处理", "loading": "加载 AI 模型",
+                  "saving": "写入 AI 输出", "exporting": "保存图片及 Mask",
+                  "page_done": "本页完成", "page_error": "本页失败",
+                  "archive": "生成 ZIP", "complete": "处理结束"}
+        if stage == "tiles":
+            if done == 0:
+                tile_started = now
+            fraction = (page - 1 + 0.95 * done / total) / pages
+            label += f"分块 {done}/{total} ({done / total:.0%})"
+            if 0 < done < total:
+                remaining = int((now - tile_started) / done * (total - done))
+                label += f" · 本页剩余推理约 {remaining // 60:02d}:{remaining % 60:02d}"
+        else:
+            label += labels.get(stage, stage)
+            if stage in ("saving", "exporting"):
+                fraction = (page - 1 + 0.95) / pages
+            elif stage in ("page_done", "page_error"):
+                fraction = min(0.99, page / pages)
+            elif stage == "archive":
+                fraction = 0.99
+            elif stage == "complete":
+                fraction = 1.0
+        progress(fraction, desc=f"{label} · 已耗时 {elapsed // 60:02d}:{elapsed % 60:02d}")
+
+    return report
+
+
+def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, x, y, zoom, kind, progress=gr.Progress()):
     if not files:
         raise gr.Error("请选择图片")
     try:
@@ -28,7 +67,7 @@ def process(files, engine_name, colors, strength, dilation, threshold, mode, til
             if not colors:
                 raise ValueError("请至少选择一种颜色")
             engine = ColorEngine(tuple(colors), int(strength), int(dilation))
-        folder, rows, archive = run_batch([Path(f) for f in files], engine, ROOT)
+        folder, rows, archive = run_batch([Path(f) for f in files], engine, ROOT, progress=progress_reporter(progress))
     except Exception as exc:
         raise gr.Error(str(exc)) from exc
     pages = [r["page"] for r in rows if r["status"] == "ok"]
@@ -65,11 +104,20 @@ def build_app():
             mask = gr.Image(label="Mask", interactive=False, format="png")
         archive = gr.File(label="下载完整分辨率结果 ZIP", interactive=False)
         table = gr.Dataframe(headers=["页", "文件名", "状态", "耗时(s)", "识别像素", "修改像素", "错误"], interactive=False)
-        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, x, y, zoom, kind], [state, page, archive, table, original, result, mask], concurrency_limit=1)
+        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, x, y, zoom, kind], [state, page, archive, table, original, result, mask], concurrency_limit=1, show_progress="full")
         for control in (page, x, y, zoom, kind):
             control.change(show_page, [state, page, x, y, zoom, kind], [original, result, mask], queue=False)
-    return demo
+    return demo.queue()
+
+
+def main():
+    cleanup_instances()
+    try:
+        # Let Gradio search for a free port instead of forcing 7860.
+        build_app().launch(server_name="127.0.0.1", share=False, inbrowser=True, max_file_size="40mb")
+    finally:
+        stop_active_workers()
 
 
 if __name__ == "__main__":
-    build_app().launch(server_name="127.0.0.1", server_port=7860, share=False, inbrowser=True, max_file_size="40mb")
+    main()

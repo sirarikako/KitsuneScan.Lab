@@ -64,12 +64,15 @@ class ColorEngine:
         return ErasureResult(output, mask)
 
 
-def run_pipeline(image: np.ndarray, engines: list[Engine]) -> ErasureResult:
+def run_pipeline(image: np.ndarray, engines: list[Engine], progress=None) -> ErasureResult:
     validate_image(image)
     current = image.copy()
     combined = np.zeros(image.shape[:2], dtype=np.uint8)
     for engine in engines:
-        result = engine.run(current)
+        if progress is not None and hasattr(engine, "run_with_progress"):
+            result = engine.run_with_progress(current, progress)
+        else:
+            result = engine.run(current)
         validate_image(result.image)
         if result.image.shape != image.shape or result.mask.shape != combined.shape or result.mask.dtype != np.uint8:
             raise ValueError(f"{engine.name}: invalid result dimensions or mask")

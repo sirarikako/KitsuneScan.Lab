@@ -29,7 +29,7 @@ def load_image(path: Path) -> np.ndarray:
         return np.array(Image.alpha_composite(white, rgba).convert("RGB"))
 
 
-def run_batch(paths: list[Path], engine: Engine, root: Path) -> tuple[Path, list[dict], Path]:
+def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None) -> tuple[Path, list[dict], Path]:
     if not 1 <= len(paths) <= MAX_FILES:
         raise ValueError("Choose 1–20 images")
     root.mkdir(parents=True, exist_ok=True)
@@ -38,11 +38,18 @@ def run_batch(paths: list[Path], engine: Engine, root: Path) -> tuple[Path, list
     rows = []
     for i, path in enumerate(paths, 1):
         page = folder / f"page-{i:03d}"
+        def notify(stage, done=0, total=0):
+            if progress:
+                progress(i, len(paths), stage, done, total)
+
         try:
+            notify("reading")
             image = load_image(path)
             started = time.perf_counter()
-            result = run_pipeline(image, [engine])
+            notify("processing")
+            result = run_pipeline(image, [engine], notify if progress else None)
             elapsed = time.perf_counter() - started
+            notify("exporting")
             changed = difference_mask(image, result.image)
             page.mkdir()
             for name, array in (("original", image), ("result", result.image), ("mask", result.mask), ("changed", changed)):
@@ -63,8 +70,13 @@ def run_batch(paths: list[Path], engine: Engine, root: Path) -> tuple[Path, list
                 shutil.rmtree(page)
             info = {"page": page.name, "source_name": path.name, "status": "error", "error": str(exc)}
         rows.append(info)
+        notify("page_done" if info["status"] == "ok" else "page_error")
+    if progress:
+        progress(len(paths), len(paths), "archive", 0, 0)
     (folder / "summary.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     archive = Path(shutil.make_archive(str(folder), "zip", root_dir=folder))
+    if progress:
+        progress(len(paths), len(paths), "complete", 0, 0)
     return folder, rows, archive
 
 
