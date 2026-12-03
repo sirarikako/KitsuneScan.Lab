@@ -29,7 +29,9 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
     source = tmp_path / "中文_日本語.png"
     image.save(source)
     original_bytes = source.read_bytes()
-    engine = StraidrEngine(threshold=0.5, mode=mode, tile=tile)
+    device = os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu")
+    threads = 1 if tile == 512 else 2
+    engine = StraidrEngine(threshold=0.5, mode=mode, tile=tile, device=device, threads=threads)
     events = []
     folder, rows, archive = run_batch([source], engine, tmp_path / "results",
                                      progress=lambda *event: events.append(event))
@@ -43,6 +45,12 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
     assert json.loads((folder / "summary.json").read_text(encoding="utf-8")) == rows
     assert rows[0]["parameters"]["tile"] == tile
     assert rows[0]["parameters"]["mode"] == mode
+    performance = rows[0]["performance"]
+    assert performance["device"].startswith(device)
+    assert performance["cpu_threads_requested"] == (threads if device == "cpu" else None)
+    assert performance["tiles"] == total
+    assert performance["model_load_seconds"] > 0
+    assert performance["inference_seconds"] > 0
     page = folder / "page-001"
     arrays = {}
     for name in ("original", "result", "mask", "changed"):
@@ -57,4 +65,26 @@ def test_real_ai_batch(tmp_path, tile, mode, size):
     with zipfile.ZipFile(archive) as z:
         assert z.testzip() is None
         assert {"summary.json", "page-001/result.png", "page-001/mask.png", "page-001/metadata.json"} <= set(z.namelist())
-    print(f"Real model tile={tile}, mode={mode}, seconds={rows[0]['seconds']}")
+    print(f"Real model tile={tile}, mode={mode}, seconds={rows[0]['seconds']}, performance={performance}")
+
+
+def test_real_cpu_thread_comparison(tmp_path):
+    if os.environ.get("KITSUNESCAN_REAL_AI_DEVICE", "cpu") != "cpu":
+        pytest.skip("CPU thread comparison only")
+    source = tmp_path / "same.png"
+    image = Image.new("RGB", (100, 100), "white")
+    draw = ImageDraw.Draw(image)
+    draw.line((15, 20, 80, 60), fill="black", width=3)
+    image.save(source)
+    results = []
+    for threads in (1, 2):
+        engine = StraidrEngine(tile=256, device="cpu", threads=threads)
+        folder, rows, _ = run_batch([source], engine, tmp_path / "compare")
+        assert rows[0]["status"] == "ok", rows
+        assert rows[0]["performance"]["cpu_threads_requested"] == threads
+        with Image.open(folder / "page-001/result.png") as output:
+            results.append(np.array(output))
+        print(f"Same input threads={threads}: {rows[0]['performance']}")
+    diff = np.abs(results[0].astype(np.int16) - results[1].astype(np.int16))
+    print(f"Thread output comparison: max_abs={diff.max()}, changed_pixels={np.count_nonzero(np.any(diff != 0, axis=2))}")
+    # Threading may cause small numeric differences; do not assert bitwise equivalence.
