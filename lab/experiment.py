@@ -31,9 +31,11 @@ def load_image(path: Path) -> np.ndarray:
         return np.array(Image.alpha_composite(white, rgba).convert("RGB"))
 
 
-def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_edge=0, cancel=None) -> tuple[Path, list[dict], Path]:
+def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_edge=0, cancel=None, comparison_engines=None) -> tuple[Path, list[dict], Path]:
     if not 1 <= len(paths) <= MAX_FILES:
         raise ValueError("Choose 1–20 images")
+    if comparison_engines is not None and len(comparison_engines) != len(paths):
+        raise ValueError("Comparison engine count mismatch")
     if max_edge not in (0, 1200, 1600, 2400):
         raise ValueError("Invalid processing resolution")
     root.mkdir(parents=True, exist_ok=True)
@@ -41,6 +43,8 @@ def run_batch(paths: list[Path], engine: Engine, root: Path, progress=None, max_
     folder.mkdir()
     rows = []
     for i, path in enumerate(paths, 1):
+        if comparison_engines is not None:
+            engine = comparison_engines[i - 1]
         page = folder / f"page-{i:03d}"
         def notify(stage, done=0, total=0):
             if progress:
