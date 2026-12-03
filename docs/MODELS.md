@@ -7,6 +7,7 @@
   - 上游未找到明确 LICENSE，权重再分发授权未确认；本仓库不复制源码或权重。用户仅在确认来源及使用条件后自行执行安装。Paddle 旧格式权重应仅从可信来源加载。
   - 安装生成本地 SHA256 记录（非作者签名），推理前校验；不虚构已确认的发布者校验值。
   - Python 3.11、独立 PaddlePaddle 2.6.2 CPU 环境；Windows 使用 protobuf 3.20.2，其他系统保留 3.20.3；CI 在 Windows 和 Linux 上分别安装 AI 环境并运行真实权重冒烟测试；模型 num_c=96，RGB [0,1] 输入，第四个输出为修复图，第五个为 clean mask。默认按 1-mean(mask) >= threshold 选择擦除区域，另保留完整输出作为对照。
-  - 512/256 分块、64 像素上下文，不整页缩放。此处是独立实验适配，不声称复现比赛的双模型融合或翻转增强。
+  - 512/256 分块、64 像素上下文，默认不整页缩放。此处是独立实验适配，不声称复现比赛的双模型融合或翻转增强。
+  - GPU 候选：Windows Python 3.11，独立 .venv-ai-gpu，PaddlePaddle GPU 3.3.0 / CUDA 12.9（[官方安装说明](https://github.com/PaddlePaddle/docs/blob/develop/docs/install/pip/windows-pip.md)）。共用同一权重及源码。安装成功且 512×512 FP32 实际 CUDA 前向通过才写验证标记；未验证时自动使用 CPU。显存不足或实际 GPU 推理失败会报告错误，不偷偷降级。GPU CI 硬件未提供，需本机验收。
   - 真实样本品质、性能及 Android/ONNX 尚未验证。
 - 后续候选：STE_str_best（同上游）、独立模型方案；根据黑笔实测决定。
