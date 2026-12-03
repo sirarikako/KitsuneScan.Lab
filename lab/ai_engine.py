@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 import json
 import os
 from pathlib import Path
@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from .ai_config import ROOT, SOURCE, WEIGHT, MANIFEST, REVISION, GPU_READY, GPU_VERSION, STR_WEIGHT, STR_MANIFEST, STR_GPU_READY, TILE_SIZES, tile_halo
-from .engines import ErasureResult, validate_image
+from .engines import ColorEngine, ErasureResult, validate_image
 from .lifecycle import kill_worker_tree
 from .cancellation import check_cancel
 from .preprocess import normalize_illumination, preprocess, METHODS
@@ -63,6 +63,7 @@ class StraidrEngine:
     offset: int = 10
     sauvola_k: float = 0.2
     stitch: str = "blend"
+    color: ColorEngine | None = None
 
     def __post_init__(self):
         if not 0 <= self.threshold <= 1 or self.mode not in ("masked", "full") or self.tile not in TILE_SIZES:
@@ -98,6 +99,7 @@ class StraidrEngine:
                 "preset": self.preset, "illumination": self.preprocessing == "normalize",
                 "preprocessing": self.preprocessing, "window": self.window, "offset": self.offset,
                 "sauvola_k": self.sauvola_k, "stitch": self.stitch,
+                "color_preerase": asdict(self.color) if self.color is not None else None,
                 "mask_semantics": "handwriting_mean_direct_v2", "revision": REVISION,
                 "weight_sha256": manifest["weight_sha256"], "device": self.device, "cpu_threads_requested": self.threads if self.device == "cpu" else None}
 
@@ -108,6 +110,13 @@ class StraidrEngine:
         check_cancel(cancel)
         validate_image(image)
         python = self.python()
+        color_result = None
+        if self.color is not None:
+            if progress:
+                progress("color")
+            color_result = self.color.run(image)
+            image = color_result.image
+            check_cancel(cancel)
         with tempfile.TemporaryDirectory(prefix="kitsunescan-ai-") as temp:
             source, output, mask = (Path(temp) / name for name in ("input.png", "output.png", "mask.png"))
             metrics = Path(temp) / "performance.json"
@@ -138,7 +147,13 @@ class StraidrEngine:
             if model_input is not None:
                 diagnostics["model_input"] = model_input
             with Image.open(output) as out, Image.open(mask) as m:
-                return ErasureResult(np.array(out.convert("RGB")), np.array(m.convert("L")), performance, diagnostics)
+                ai_mask = np.array(m.convert("L"))
+                combined = ai_mask
+                if color_result is not None:
+                    diagnostics.update({"color_result": color_result.image, "color_mask": color_result.mask, "ai_mask": ai_mask})
+                    combined = np.maximum(ai_mask, color_result.mask)
+                    performance["color_mask_pixels"] = int(np.count_nonzero(color_result.mask))
+                return ErasureResult(np.array(out.convert("RGB")), combined, performance, diagnostics)
 
 
 def run_worker(command, progress=None, timeout=1800, cancel=None, env=None):

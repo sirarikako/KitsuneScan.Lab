@@ -35,18 +35,23 @@ def cached_inputs(page):
 
 
 def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
-    _, score = cached_inputs(page)
+    meta, score = cached_inputs(page)
     h, w = score.shape
     cw, ch = max(1, round(w / zoom)), max(1, round(h / zoom))
     left = max(0, min(w - cw, round(x / 100 * w - cw / 2)))
     top = max(0, min(h - ch, round(y / 100 * h - ch / 2)))
     bounds = (left, top, left + cw, top + ch)
-    with Image.open(page / "original.png") as source, Image.open(page / "ai_raw.png") as raw:
+    color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
+    base = "color_result.png" if color_enabled else "original.png"
+    with Image.open(page / base) as source, Image.open(page / "ai_raw.png") as raw:
         if source.size != (w, h) or raw.size != (w, h):
             raise ValueError("Cached dimensions mismatch")
         original = np.array(source.convert("RGB").crop(bounds))
         restored = np.array(raw.convert("RGB").crop(bounds))
     result, mask = apply_policy(original, restored, score[top:top + ch, left:left + cw], threshold, mode)
+    if color_enabled:
+        with Image.open(page / "color_mask.png") as color_mask:
+            mask = np.maximum(mask, np.array(color_mask.convert("L").crop(bounds)))
     outputs = [Image.fromarray(result), Image.fromarray(mask)]
     for image, resampling in zip(outputs, (Image.Resampling.LANCZOS, Image.Resampling.NEAREST)):
         image.thumbnail((1600, 1600), resampling)
@@ -56,12 +61,20 @@ def preview_cached(page, threshold, mode, x=50, y=50, zoom=1):
 def export_cached(page, root, threshold, mode):
     started = time.perf_counter()
     meta, score = cached_inputs(page)
-    with Image.open(page / "original.png") as source, Image.open(page / "ai_raw.png") as raw:
+    color_enabled = bool(meta.get("parameters", {}).get("color_preerase"))
+    base = "color_result.png" if color_enabled else "original.png"
+    with Image.open(page / base) as source, Image.open(page / "ai_raw.png") as raw:
         original = np.array(source.convert("RGB"))
         restored = np.array(raw.convert("RGB"))
     if original.shape != restored.shape or original.shape[:2] != score.shape or not np.isfinite(score).all():
         raise ValueError("Invalid cached inference artifacts")
     result, mask = apply_policy(original, restored, score, threshold, mode)
+    ai_mask = mask.copy()
+    if color_enabled:
+        with Image.open(page / "color_mask.png") as color_mask:
+            mask = np.maximum(mask, np.array(color_mask.convert("L")))
+        with Image.open(page / "original.png") as source:
+            original = np.array(source.convert("RGB"))
     changed = np.any(original != result, axis=2).astype(np.uint8) * 255
     folder = Path(root) / ("recompose-" + uuid4().hex)
     dest = folder / "page-001"
@@ -71,6 +84,8 @@ def export_cached(page, root, threshold, mode):
         shutil.copytree(page, dest)
         for name, array in (("result", result), ("mask", mask), ("changed", changed)):
             Image.fromarray(array).save(dest / f"{name}.png")
+        if color_enabled:
+            Image.fromarray(ai_mask).save(dest / "ai_mask.png")
         meta["recomposed_from"] = f"{page.parent.name}/{page.name}"
         meta["original_inference_seconds"] = meta.get("original_inference_seconds", meta.get("seconds"))
         meta["parameters"].update({"threshold": threshold, "mode": mode})
