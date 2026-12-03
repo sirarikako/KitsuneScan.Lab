@@ -11,3 +11,5 @@
   - GPU 候选：Windows Python 3.11，独立 .venv-ai-gpu，PaddlePaddle GPU 3.3.0 / CUDA 12.9（[官方安装说明](https://github.com/PaddlePaddle/docs/blob/develop/docs/install/pip/windows-pip.md)）。共用同一权重及源码。安装成功且 512×512 FP32 实际 CUDA 前向通过才写验证标记；未验证时自动使用 CPU。显存不足或实际 GPU 推理失败会报告错误，不偷偷降级。GPU CI 硬件未提供，需本机验收。
   - 真实样本品质、性能及 Android/ONNX 尚未验证。
 - 后续候选：STE_str_best（同上游）、独立模型方案；根据黑笔实测决定。
+
+- CPU/GPU 共用源码目录。重复安装会先识别并清理旧版本推理产生的未跟踪 __pycache__/*.pyc；其他源码修改或未跟踪文件仍拒绝并显示具体路径。推理和冒烟测试禁止生成 Python 字节码缓存，不需要重新下载权重或升级 pip。
