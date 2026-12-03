@@ -69,7 +69,7 @@ def progress_reporter(progress):
     return report
 
 
-def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, x, y, zoom, kind, progress=gr.Progress()):
+def process(files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, preset, illumination, x, y, zoom, kind, progress=gr.Progress()):
     global _active_cancel
     if not files:
         raise gr.Error("请选择图片")
@@ -80,7 +80,7 @@ def process(files, engine_name, colors, strength, dilation, threshold, mode, til
         _active_cancel = cancel
     try:
         if engine_name == "straidr":
-            engine = StraidrEngine(float(threshold), mode, int(tile), device=device, threads=int(threads))
+            engine = StraidrEngine(float(threshold), mode, int(tile), device=device, threads=int(threads), preset=preset, illumination=bool(illumination))
             engine.python()
         else:
             if not colors:
@@ -110,8 +110,8 @@ def build_app():
         files = gr.File(label="选择图片（最多 20 张）", file_count="multiple", file_types=["image"], type="filepath")
         engine_name = gr.Radio([("AI 黑笔 / 通用手写（STRAIDR）", "straidr"), ("OpenCV 红蓝笔", "opencv")], value="straidr", label="处理引擎")
         with gr.Row():
-            threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 擦除概率阈值")
-            mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="masked", label="AI 输出模式")
+            threshold = gr.Slider(0.05, 0.95, value=0.5, step=0.05, label="AI 手写识别分数阈值（非概率）")
+            mode = gr.Radio([("仅模型识别区域（保护模式）", "masked"), ("完整模型输出", "full")], value="full", label="AI 输出模式")
             tile = gr.Radio([("512 像素", 512), ("256 像素（低内存）", 256)], value=512, label="AI 分块")
         with gr.Row():
             device = gr.Radio([("自动（已验证 GPU 优先）", "auto"), ("CPU", "cpu"), ("CUDA GPU", "gpu")],
@@ -120,6 +120,10 @@ def build_app():
                                   value=0, label="CPU 计算线程（GPU 忽略）")
             max_edge = gr.Radio([("原始分辨率", 0), ("高清 2400", 2400), ("标准 1600", 1600), ("快速 1200", 1200)],
                                 value=0, label="处理最长边（缩小会降低输出分辨率）")
+        with gr.Row():
+            preset = gr.Radio([("快速（单次推理）", "fast"), ("上游风格（镜像填充＋水平翻转）", "upstream")],
+                              value="fast", label="AI 推理方式")
+            illumination = gr.Checkbox(value=False, label="实验：纸面光照均衡（仅模型输入）")
         gr.Markdown("GPU 环境：" + ("已通过安装验证" if gpu_validated() else "未验证，请运行 setup_ai_gpu.bat；自动模式使用 CPU"))
         with gr.Row():
             colors = gr.CheckboxGroup([("红笔", "red"), ("蓝笔", "blue")], value=["red", "blue"], label="擦除颜色")
@@ -134,14 +138,14 @@ def build_app():
             zoom = gr.Slider(1, 8, value=1, step=1, label="同步缩放倍率")
             x = gr.Slider(0, 100, value=50, label="中心 X (%)")
             y = gr.Slider(0, 100, value=50, label="中心 Y (%)")
-            kind = gr.Radio([("识别 Mask", "mask"), ("实际修改 Mask", "changed")], value="mask", label="Mask 类型")
+            kind = gr.Radio([("识别 Mask", "mask"), ("实际修改 Mask", "changed"), ("识别分数灰度图", "score"), ("完整 AI 原始输出", "ai_raw"), ("光照均衡后的模型输入", "model_input")], value="mask", label="诊断图类型")
         with gr.Row():
             original = gr.Image(label="处理前图片", interactive=False, format="png")
             result = gr.Image(label="处理结果", interactive=False, format="png")
-            mask = gr.Image(label="Mask", interactive=False, format="png")
+            mask = gr.Image(label="诊断图", interactive=False, format="png")
         archive = gr.File(label="下载处理结果 ZIP", interactive=False)
         table = gr.Dataframe(headers=["页", "文件名", "状态", "设备", "总耗时(s)", "加载(s)", "分块推理(s)", "分块数", "识别像素", "修改像素", "错误"], interactive=False)
-        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, x, y, zoom, kind], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full")
+        execute.click(process, [files, engine_name, colors, strength, dilation, threshold, mode, tile, device, threads, max_edge, preset, illumination, x, y, zoom, kind], [state, page, archive, table, original, result, mask, status], concurrency_limit=1, show_progress="full")
         cancel_button.click(cancel_current, outputs=status, queue=False, show_progress="hidden")
         for control in (page, x, y, zoom, kind):
             control.change(show_page, [state, page, x, y, zoom, kind], [original, result, mask], queue=False)
