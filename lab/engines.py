@@ -30,14 +30,17 @@ class ColorEngine:
     strength: int = 50
     dilation: int = 0
     name: str = "opencv-color"
+    method: str = "combined"
 
     def __post_init__(self):
         if not set(self.colors) <= {"red", "blue"}:
             raise ValueError("Unsupported color")
+        if self.method not in ("hsv", "rgb", "lab", "local", "combined"):
+            raise ValueError("Invalid color detection method")
         if not 0 <= self.strength <= 100 or not 0 <= self.dilation <= 3:
             raise ValueError("Invalid strength or dilation")
 
-    def run(self, image: np.ndarray) -> ErasureResult:
+    def detect(self, image: np.ndarray) -> np.ndarray:
         validate_image(image)
         hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
         h, s, v = cv2.split(hsv)
@@ -51,14 +54,60 @@ class ColorEngine:
             selected |= (h <= 5 + spread) | (h >= 175 - spread)
         if "blue" in self.colors:
             selected |= (h >= 105 - spread) & (h <= 125 + spread)
-        mask = ((selected & eligible).astype(np.uint8) * 255)
+        selected &= eligible
+        if self.method != "hsv":
+            # Signed channel differences retain weak chroma discarded by HSV saturation.
+            r, g, b = (c.astype(np.int16) for c in cv2.split(image))
+            red = r - np.maximum(g, b)
+            blue = b - np.maximum(r, g)
+            delta = round(18 - 15 * self.strength / 100)
+            rgb = np.zeros(h.shape, dtype=bool)
+            lab_mask = np.zeros_like(rgb)
+            local = np.zeros_like(rgb)
+            if self.method in ("lab", "combined"):
+                _, a, lab_b = cv2.split(cv2.cvtColor(image, cv2.COLOR_RGB2LAB))
+                a = a.astype(np.int16) - 128
+                lab_b = lab_b.astype(np.int16) - 128
+                lab_min = max(2, round(delta * 0.5))
+            for color, chroma in (("red", red), ("blue", blue)):
+                if color not in self.colors:
+                    continue
+                rgb |= chroma >= delta
+                if self.method in ("lab", "combined"):
+                    # Require the corresponding RGB direction to reject green/yellow.
+                    axis = a if color == "red" else -lab_b
+                    lab_mask |= (axis >= lab_min) & (chroma >= max(2, delta // 2))
+                if self.method in ("local", "combined"):
+                    height, width = chroma.shape
+                    scale = min(1.0, 512 / max(height, width))
+                    small = cv2.resize(chroma.astype(np.float32), (max(1, round(width * scale)),
+                                       max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+                    # Median background estimate in signed chroma, not grayscale.
+                    background = cv2.medianBlur(small, 5)
+                    background = cv2.resize(background, (width, height), interpolation=cv2.INTER_LINEAR)
+                    local |= (chroma >= max(2, delta // 2)) & (chroma - background >= delta)
+            if self.method == "rgb":
+                selected = rgb
+            elif self.method == "lab":
+                selected = lab_mask
+            elif self.method == "local":
+                selected = local
+            else:
+                # Require local chroma contrast for the weak-color branch to reduce paper tint.
+                selected |= local & (rgb | lab_mask)
+            selected &= v >= val_min
+        mask = selected.astype(np.uint8) * 255
         if self.dilation:
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * self.dilation + 1,) * 2)
             mask = cv2.dilate(mask, kernel)
+        return mask
+
+    def run(self, image: np.ndarray) -> ErasureResult:
+        mask = self.detect(image)
         if not mask.any():
             return ErasureResult(image.copy(), mask)
-        if mask.all():
-            raise ValueError("Mask covers entire image; reduce strength or dilation")
+        if mask.all() or (self.method != "hsv" and np.count_nonzero(mask) > mask.size * 0.4):
+            raise ValueError("Mask covers too much of image; reduce strength or dilation")
         # Telea estimates a local background. Do not modify any pixel outside the mask.
         repaired = cv2.inpaint(image, mask, 3, cv2.INPAINT_TELEA)
         output = image.copy()
